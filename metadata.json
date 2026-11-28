@@ -1,0 +1,6 @@
+{
+  "name": "Las Lilis – Mini Feria Market",
+  "description": "Videojuego 3D de gestión de un puesto de verduras en una feria libre de Valparaíso, Chile.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
