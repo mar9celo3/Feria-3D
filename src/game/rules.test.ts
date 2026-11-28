@@ -90,8 +90,8 @@ test('hard mode failure triggers on max angry walkouts or bankruptcy, never on e
   assert.equal(checkHardModeFailure(bankruptHard), 'bankrupt');
 });
 
-test('save serialization preserves difficulty, character, upgrades, and workers', () => {
-  const save = createInitialSaveData('dificil', 'mateo');
+test('save serialization preserves difficulty, character marcelo, upgrades, and workers', () => {
+  const save = createInitialSaveData('dificil', 'marcelo');
   save.money = 7350;
   save.level = 4;
   save.upgrades.stallTier = 2;
@@ -103,13 +103,19 @@ test('save serialization preserves difficulty, character, upgrades, and workers'
 
   assert.ok(restored);
   assert.equal(restored.difficulty, 'dificil');
-  assert.equal(restored.character, 'mateo');
+  assert.equal(restored.character, 'marcelo');
   assert.equal(restored.money, 7350);
   assert.equal(restored.level, 4);
   assert.equal(restored.upgrades.stallTier, 2);
   assert.equal(restored.workers.cajero.hired, true);
   assert.equal(restored.workers.cajero.level, 2);
   assert.ok(restored.unlockedProduce.includes('pepino'));
+
+  // Legacy 'mateo' save migrates cleanly to 'marcelo'
+  const legacyRaw = raw.replace('"marcelo"', '"mateo"');
+  const migrated = deserializeSaveData(legacyRaw);
+  assert.ok(migrated);
+  assert.equal(migrated.character, 'marcelo');
 });
 
 test('mission progress and difficulty scaling work accurately', () => {

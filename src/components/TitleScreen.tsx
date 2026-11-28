@@ -50,10 +50,10 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
     <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between safe-area-inset p-3 sm:p-6 overflow-y-auto">
       {/* Main Content Split: Panel on Left, Sunny 3D Feria Vista on Right */}
       <div className="my-auto w-full max-w-6xl mx-auto flex flex-col lg:flex-row items-center lg:items-stretch justify-between gap-4">
-        <div className="pointer-events-auto w-full max-w-[460px] bg-[#FDF6E7]/95 border-2 border-[#1F5E34] rounded-2xl shadow-[0_18px_45px_rgba(14,35,21,0.42)] p-4 sm:p-5 text-[#19281D]">
+        <div className="pointer-events-auto w-full max-w-[464px] bg-[#FDF6E7]/96 snes-panel rounded-lg p-4 sm:p-5 text-[#19281D]">
           {/* Brand Lockup with User's Las Lilis Logo */}
-          <div className="flex items-center gap-3.5 pb-3.5 border-b border-[#1F5E34]/15">
-            <div className="w-16 h-16 sm:w-20 sm:h-20 shrink-0 rounded-full overflow-hidden border-2 border-[#1F5E34] bg-[#FDF6E7] shadow-sm">
+          <div className="flex items-center gap-3.5 pb-3.5 border-b-2 border-[#1F5E34]/20">
+            <div className="w-16 h-16 sm:w-20 sm:h-20 shrink-0 rounded-md overflow-hidden border-[3px] border-[#16241B] bg-[#FDF6E7] shadow-[0_3px_0_#16241B]">
               <img
                 src={ASSET_PATHS.logo}
                 alt="Logo Puesto de Verduras Las Lilis"
@@ -62,13 +62,13 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               />
             </div>
             <div className="min-w-0">
-              <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-[#1F5E34] leading-none">
+              <h1 className="font-pixel text-2xl sm:text-3xl font-bold tracking-tight text-[#1F5E34] leading-none drop-shadow-[0_2px_0_#E5D7B8]">
                 LAS LILIS
               </h1>
-              <p className="text-xs sm:text-sm font-semibold text-[#B8472A] mt-1">
-                Mini Feria Market · Valparaíso, Chile
+              <p className="font-pixel text-[11px] sm:text-xs font-bold text-[#B8472A] mt-1.5">
+                Mini Feria · Valparaíso
               </p>
-              <p className="text-xs text-[#425948] mt-0.5">
+              <p className="text-xs text-[#425948] mt-0.5 font-medium">
                 ¡La feria más entretenida de Valparaíso!
               </p>
             </div>
@@ -83,7 +83,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               {(
                 [
                   { id: 'lili', name: 'Lili', role: 'Dueña del puesto', img: ASSET_PATHS.lili },
-                  { id: 'mateo', name: 'Mateo', role: 'Maestro feriante', img: ASSET_PATHS.mateo },
+                  { id: 'marcelo', name: 'Marcelo', role: 'Maestro feriante', img: ASSET_PATHS.marcelo },
                 ] as const
               ).map((ch) => {
                 const active = selectedCharacter === ch.id;
@@ -173,7 +173,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   type="button"
                   data-start="true"
                   onClick={onContinueGame}
-                  className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#1F5E34] hover:bg-[#194E2B] active:scale-[0.99] text-[#FDF6E7] font-display font-bold text-base shadow-md transition-all cursor-pointer whitespace-nowrap"
+                  className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-md bg-[#1F6E3B] hover:bg-[#195C31] text-[#FDF6E7] font-pixel font-bold text-sm sm:text-base snes-btn cursor-pointer whitespace-nowrap"
                 >
                   <Play className="w-5 h-5 fill-current" aria-hidden="true" />
                   <span>Continuar Partida</span>
@@ -186,7 +186,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   <button
                     type="button"
                     onClick={handleNewGameClick}
-                    className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[#EFE4CC] hover:bg-[#E5D7B8] text-[#1D3022] font-semibold text-sm border border-[#1F5E34]/20 transition-colors cursor-pointer whitespace-nowrap"
+                    className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-md bg-[#EFE4CC] hover:bg-[#E5D7B8] text-[#1D3022] font-bold text-xs sm:text-sm border-2 border-[#16241B] shadow-[0_3px_0_#16241B] active:translate-y-0.5 transition-all cursor-pointer whitespace-nowrap"
                   >
                     <RotateCcw className="w-4 h-4" aria-hidden="true" />
                     <span>Nueva Partida</span>
@@ -194,7 +194,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   <button
                     type="button"
                     onClick={onOpenSettings}
-                    className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[#EFE4CC] hover:bg-[#E5D7B8] text-[#1D3022] font-semibold text-sm border border-[#1F5E34]/20 transition-colors cursor-pointer whitespace-nowrap"
+                    className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-md bg-[#EFE4CC] hover:bg-[#E5D7B8] text-[#1D3022] font-bold text-xs sm:text-sm border-2 border-[#16241B] shadow-[0_3px_0_#16241B] active:translate-y-0.5 transition-all cursor-pointer whitespace-nowrap"
                   >
                     <Settings className="w-4 h-4" aria-hidden="true" />
                     <span>Configuración</span>
@@ -207,7 +207,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   type="button"
                   data-start="true"
                   onClick={handleNewGameClick}
-                  className="flex-1 flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#1F5E34] hover:bg-[#194E2B] active:scale-[0.99] text-[#FDF6E7] font-display font-bold text-lg shadow-md transition-all cursor-pointer whitespace-nowrap"
+                  className="flex-1 flex items-center justify-center gap-2 py-3 px-4 rounded-md bg-[#1F6E3B] hover:bg-[#195C31] text-[#FDF6E7] font-pixel font-bold text-sm sm:text-base snes-btn cursor-pointer whitespace-nowrap"
                 >
                   <Play className="w-5 h-5 fill-current" aria-hidden="true" />
                   <span>Nueva Partida</span>
@@ -216,7 +216,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   type="button"
                   onClick={onOpenSettings}
                   aria-label="Configuración"
-                  className="flex items-center justify-center p-3 rounded-xl bg-[#EFE4CC] hover:bg-[#E5D7B8] text-[#1D3022] border border-[#1F5E34]/20 transition-colors cursor-pointer"
+                  className="flex items-center justify-center p-3 rounded-md bg-[#EFE4CC] hover:bg-[#E5D7B8] text-[#1D3022] border-[3px] border-[#16241B] shadow-[0_4px_0_#16241B] active:translate-y-0.5 transition-all cursor-pointer"
                 >
                   <Settings className="w-5 h-5" aria-hidden="true" />
                 </button>
@@ -227,8 +227,10 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       </div>
 
       {/* Bottom Clean Single-Line Control Hint */}
-      <div className="mt-2 text-center text-xs font-semibold text-[#FDF6E7] hud-text-stroke tracking-wide">
-        WASD / Joystick Mover · Shift Correr · E / Espacio Acción · Arrastrar Girar Cámara · P Pausa
+      <div className="mt-2 flex justify-center">
+        <div className="px-4 py-1.5 rounded-md bg-[#16261C]/92 border-2 border-[#E7B64C] shadow-[0_3px_0_#0D1811] text-center text-[11px] sm:text-xs font-semibold text-[#FDF6E7] tracking-wide">
+          WASD / Joystick Mover · Shift Correr · E / Espacio Acción · Arrastrar Mover Cámara · P Pausa
+        </div>
       </div>
 
       {/* Overwrite Confirmation Modal */}

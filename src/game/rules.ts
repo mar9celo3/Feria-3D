@@ -275,13 +275,18 @@ export function deserializeSaveData(raw: string | null): SaveData | null {
     ) {
       return null;
     }
+    const normalizedChar: CharacterId =
+      parsed.character === 'marcelo' || (parsed.character as string) === 'mateo'
+        ? 'marcelo'
+        : 'lili';
     const base = createInitialSaveData(
       parsed.difficulty as DifficultyId,
-      parsed.character === 'mateo' ? 'mateo' : 'lili',
+      normalizedChar,
     );
     return {
       ...base,
       ...parsed,
+      character: normalizedChar,
       upgrades: { ...base.upgrades, ...(parsed.upgrades || {}) },
       workers: {
         reponedor: { ...base.workers.reponedor, ...(parsed.workers?.reponedor || {}) },

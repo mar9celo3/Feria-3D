@@ -2,6 +2,7 @@
 
 :root {
   --font-display: "Fredoka", "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-pixel: "Silkscreen", "Fredoka", monospace;
   --font-body: "Plus Jakarta Sans", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
   --feria-cream: #fdf6e7;
@@ -9,7 +10,7 @@
   --feria-leaf: #3f9c42;
   --feria-tomato: #d94832;
   --feria-ochre: #f09c2b;
-  --feria-ink: #1a2b1e;
+  --feria-ink: #16241b;
 }
 
 html,
@@ -28,13 +29,56 @@ body,
   user-select: none;
 }
 
+canvas {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
 .font-display {
   font-family: var(--font-display);
+}
+
+.font-pixel {
+  font-family: var(--font-pixel);
 }
 
 .font-mono-num {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+/* Modern 16-bit SNES RPG Beveled Frames & Buttons */
+.snes-panel {
+  border: 3px solid #16241b;
+  box-shadow:
+    inset 0 3px 0 rgba(255, 255, 255, 0.72),
+    inset 0 -3px 0 rgba(145, 118, 76, 0.28),
+    0 5px 0 rgba(16, 30, 20, 0.42);
+}
+
+.snes-panel-dark {
+  border: 3px solid #122117;
+  box-shadow:
+    inset 0 2px 0 rgba(243, 210, 122, 0.45),
+    inset 0 -3px 0 rgba(10, 22, 14, 0.55),
+    0 4px 0 rgba(14, 28, 19, 0.48);
+}
+
+.snes-btn {
+  border: 3px solid #16241b;
+  box-shadow:
+    inset 0 3px 0 rgba(255, 255, 255, 0.32),
+    inset 0 -3px 0 rgba(0, 0, 0, 0.26),
+    0 4px 0 #16241b;
+  transition: transform 80ms ease, box-shadow 80ms ease, background-color 120ms ease;
+}
+
+.snes-btn:active {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.26),
+    0 2px 0 #16241b;
 }
 
 .hud-text-stroke {

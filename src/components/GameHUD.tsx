@@ -103,28 +103,28 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       {/* TOP PERIMETER BAR */}
       <div className="flex items-start justify-between gap-1.5 sm:gap-2">
         {/* Top-Left: Cash, Level & Active Objective */}
-        <div className="flex flex-col gap-1.5 min-w-0 max-w-[49vw] sm:max-w-[330px]">
-          <div className="flex items-center gap-2 bg-[#1B3A24]/92 border-2 border-[#E7B64C] rounded-xl px-2.5 sm:px-3 py-1 sm:py-1.5 shadow-md text-[#FDF6E7]">
+        <div className="flex flex-col gap-1.5 min-w-0 max-w-[49vw] sm:max-w-[335px]">
+          <div className="flex items-center gap-2 bg-[#1A3823]/95 snes-panel-dark rounded-md px-2.5 sm:px-3 py-1 sm:py-1.5 text-[#FDF6E7]">
             <div className="min-w-0">
-              <div className="text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-[#F3D27A] leading-none truncate">
+              <div className="font-pixel text-[8px] sm:text-[9px] uppercase tracking-wider text-[#F5D26B] leading-none truncate">
                 {diffLabel}
               </div>
               <div
                 data-testid="hud-money"
-                className="font-mono-num font-bold text-base sm:text-2xl leading-tight text-[#FDF6E7] whitespace-nowrap"
+                className="font-pixel font-bold text-sm sm:text-xl leading-tight text-[#FFF8E3] whitespace-nowrap mt-0.5"
               >
                 {formatCLP(hud.money)}
               </div>
             </div>
-            <div className="h-6 sm:h-7 w-px bg-[#FDF6E7]/20 shrink-0" aria-hidden="true" />
-            <div className="min-w-[44px] sm:min-w-[68px]">
-              <div className="flex items-center justify-between text-[10px] sm:text-[11px] font-bold whitespace-nowrap">
-                <span className="text-[#9EE39F]">Nv.{hud.level}</span>
-                <span className="hidden sm:inline font-mono-num text-[10px] opacity-80">{xpRatio}%</span>
+            <div className="h-6 sm:h-7 w-[2px] bg-[#FDF6E7]/25 shrink-0" aria-hidden="true" />
+            <div className="min-w-[46px] sm:min-w-[70px]">
+              <div className="flex items-center justify-between font-pixel text-[9px] sm:text-[10px] font-bold whitespace-nowrap">
+                <span className="text-[#9EE89F]">Nv.{hud.level}</span>
+                <span className="hidden sm:inline text-[9px] opacity-85">{xpRatio}%</span>
               </div>
-              <div className="mt-1 h-1.5 sm:h-2 w-full bg-[#0F2415] rounded-full overflow-hidden">
+              <div className="mt-1 h-2 w-full bg-[#0E2014] border border-[#122417] overflow-hidden">
                 <div
-                  className="h-full bg-[#5CD663] transition-transform duration-150 origin-left"
+                  className="h-full bg-[#52DE5E] transition-transform duration-150 origin-left"
                   style={{ transform: `scaleX(${xpRatio / 100})` }}
                 />
               </div>
@@ -132,9 +132,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           </div>
 
           {/* Compact Mission Objective */}
-          <div className="bg-[#FDF6E7]/92 border border-[#1F5E34]/40 rounded-xl px-2 sm:px-2.5 py-1 sm:py-1.5 shadow-sm text-[#19281D]">
+          <div className="bg-[#FDF6E7]/95 snes-panel rounded-md px-2 sm:px-2.5 py-1 sm:py-1.5 text-[#19281D]">
             <div className="flex items-center justify-between gap-1.5">
-              <span className="font-display font-bold text-[11px] sm:text-xs truncate">
+              <span className="font-pixel font-bold text-[10px] sm:text-[11px] truncate">
                 {hud.currentMission.completedAll ? (
                   <span className="inline-flex items-center gap-1 text-[#1F5E34]">
                     <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -145,20 +145,20 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 )}
               </span>
               {!hud.currentMission.completedAll && (
-                <span className="font-mono-num text-[10px] sm:text-[11px] font-bold text-[#1F5E34] shrink-0">
+                <span className="font-pixel text-[9px] sm:text-[10px] font-bold text-[#1F5E34] shrink-0">
                   {hud.currentMission.progress}/{hud.currentMission.target}
                 </span>
               )}
             </div>
             {!hud.currentMission.completedAll && (
               <div className="mt-1 flex items-center gap-1.5">
-                <div className="flex-1 h-1.5 bg-[#1F5E34]/15 rounded-full overflow-hidden">
+                <div className="flex-1 h-2 bg-[#1F5E34]/20 border border-[#16241B]/40 overflow-hidden">
                   <div
                     className="h-full bg-[#E59824] transition-transform duration-150 origin-left"
                     style={{ transform: `scaleX(${missionRatio / 100})` }}
                   />
                 </div>
-                <span className="font-mono-num text-[10px] font-bold text-[#9C5C08] shrink-0">
+                <span className="font-pixel text-[9px] font-bold text-[#9C5C08] shrink-0">
                   +{formatCLP(hud.currentMission.rewardMoney)}
                 </span>
               </div>
@@ -170,13 +170,13 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         <div className="flex flex-col items-end gap-1.5 shrink-0">
           <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5">
             {/* Customer count */}
-            <div className="flex items-center gap-1 bg-[#1B3A24]/90 border border-[#FDF6E7]/25 rounded-xl px-2 sm:px-2.5 py-1.5 text-[#FDF6E7] shadow-sm">
+            <div className="flex items-center gap-1 bg-[#1A3823]/95 snes-panel-dark rounded-md px-2 sm:px-2.5 py-1.5 text-[#FDF6E7]">
               <Users className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#F3D27A]" aria-hidden="true" />
-              <span data-testid="hud-customers" className="font-mono-num text-[11px] sm:text-sm font-bold whitespace-nowrap">
+              <span data-testid="hud-customers" className="font-pixel text-[10px] sm:text-xs font-bold whitespace-nowrap">
                 {hud.activeCustomers}/{hud.maxCustomers}
               </span>
               {hud.queueLength > 0 && (
-                <span className="hidden sm:inline text-[11px] font-bold text-[#FFD166] ml-0.5 whitespace-nowrap">
+                <span className="hidden sm:inline font-pixel text-[10px] font-bold text-[#FFD166] ml-0.5 whitespace-nowrap">
                   · Caja {hud.queueLength}
                 </span>
               )}
@@ -190,7 +190,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 e.currentTarget.blur();
                 onOpenUpgrades();
               }}
-              className="flex items-center gap-1 sm:gap-1.5 bg-[#D94832] hover:bg-[#BE3A26] active:scale-95 text-[#FDF6E7] font-display font-bold text-[11px] sm:text-sm px-2 sm:px-3 py-1.5 sm:py-2 rounded-xl border-2 border-[#FDF6E7]/75 shadow-md transition-all cursor-pointer whitespace-nowrap"
+              className="flex items-center gap-1 sm:gap-1.5 bg-[#D94832] hover:bg-[#BE3A26] text-[#FDF6E7] font-pixel font-bold text-[10px] sm:text-xs px-2 sm:px-3 py-1.5 sm:py-2 rounded-md snes-btn cursor-pointer whitespace-nowrap"
             >
               <ShoppingBag className="w-3.5 h-3.5 sm:w-4 sm:h-4" aria-hidden="true" />
               <span>Mejoras</span>
@@ -205,7 +205,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 e.currentTarget.blur();
                 onToggleMute();
               }}
-              className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-xl bg-[#1B3A24]/90 hover:bg-[#275234] text-[#FDF6E7] border border-[#FDF6E7]/25 shadow-sm cursor-pointer shrink-0"
+              className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-md bg-[#1A3823]/95 hover:bg-[#275234] text-[#FDF6E7] snes-panel-dark cursor-pointer shrink-0"
             >
               {settings.soundEnabled ? (
                 <Volume2 className="w-4 h-4" aria-hidden="true" />
@@ -222,7 +222,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 e.currentTarget.blur();
                 onOpenSettings();
               }}
-              className="hidden sm:flex w-9 h-9 items-center justify-center rounded-xl bg-[#1B3A24]/90 hover:bg-[#275234] text-[#FDF6E7] border border-[#FDF6E7]/25 shadow-sm cursor-pointer shrink-0"
+              className="hidden sm:flex w-9 h-9 items-center justify-center rounded-md bg-[#1A3823]/95 hover:bg-[#275234] text-[#FDF6E7] snes-panel-dark cursor-pointer shrink-0"
             >
               <Settings className="w-4 h-4" aria-hidden="true" />
             </button>
@@ -235,7 +235,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 e.currentTarget.blur();
                 onPause();
               }}
-              className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-xl bg-[#1B3A24]/90 hover:bg-[#275234] text-[#FDF6E7] border border-[#FDF6E7]/25 shadow-sm cursor-pointer shrink-0"
+              className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-md bg-[#1A3823]/95 hover:bg-[#275234] text-[#FDF6E7] snes-panel-dark cursor-pointer shrink-0"
             >
               <Pause className="w-4 h-4" aria-hidden="true" />
             </button>

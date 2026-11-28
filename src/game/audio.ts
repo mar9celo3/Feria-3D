@@ -17,8 +17,12 @@ export class FeriaAudio {
     }
   }
 
-  public unlock() {
+  public unlock(fromUserGesture = false) {
     if (typeof window === 'undefined') return;
+    const activation = (navigator as Navigator & { userActivation?: { hasBeenActive?: boolean } }).userActivation;
+    if (!fromUserGesture && activation && !activation.hasBeenActive) {
+      return;
+    }
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (AudioCtx) {
@@ -28,7 +32,7 @@ export class FeriaAudio {
     if (this.ctx && this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
-    if (this.musicEnabled && this.musicTimer === null) {
+    if (this.musicEnabled && this.musicTimer === null && this.ctx && this.ctx.state === 'running') {
       this.startMusicLoop();
     }
   }

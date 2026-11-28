@@ -2,7 +2,7 @@ export type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
 
 export type DifficultyId = 'facil' | 'normal' | 'dificil';
 
-export type CharacterId = 'lili' | 'mateo';
+export type CharacterId = 'lili' | 'marcelo';
 
 export type GraphicsQuality = 'auto' | 'alta' | 'media' | 'baja';
 

@@ -1,6 +1,5 @@
-import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  ASSET_PATHS,
   CUSTOMER_ARCHETYPES,
   DEFAULT_SETTINGS,
   DIFFICULTIES,
@@ -8,6 +7,7 @@ import {
   PLAYER_SPAWN_POS,
   PRODUCE_LIST,
   PRODUCE_MAP,
+  PRODUCE_SLOTS,
   REGISTER_OPERATOR_POS,
   REGISTER_POS,
   REGISTER_QUEUE_START,
@@ -17,19 +17,12 @@ import {
 } from './config';
 import { FeriaAudio } from './audio';
 import {
-  animateCharacterRig,
-  createCustomerCharacter,
-  createEmotionSprite,
-  createPlayableCharacter,
-  createWorkerCharacter,
-  type AnimatedCharacterRig,
-} from './models/characters';
-import {
-  createMarketWorld,
-  syncProduceVisualStack,
-  type MarketWorldRefs,
-} from './models/environment';
-import { createProduceMesh } from './models/vegetables';
+  drawCustomer2D,
+  drawPlayableCharacter2D,
+  drawWorker2D,
+} from './canvas2d/characters2d';
+import { drawPixelDitherBand, drawSnesBox } from './canvas2d/pixelArt';
+import { drawProduce2D } from './canvas2d/vegetables2d';
 import {
   applyXpGain,
   checkHardModeFailure,
@@ -52,6 +45,7 @@ import {
   serializeSaveData,
 } from './rules';
 import type {
+  AABB,
   CharacterId,
   CustomerArchetypeId,
   DifficultyId,
@@ -67,9 +61,11 @@ import type {
 interface CustomerEntity {
   id: number;
   archetype: CustomerArchetypeId;
-  rig: AnimatedCharacterRig;
   x: number;
   z: number;
+  facingX: number;
+  walkPhase: number;
+  moving: boolean;
   targetX: number;
   targetZ: number;
   exitX: number;
@@ -81,15 +77,17 @@ interface CustomerEntity {
   maxPatience: number;
   waitStockTimer: number;
   checkoutProgress: number;
-  bubble?: THREE.Sprite;
+  bubble?: { text: string; bg: string };
   bubbleTimer: number;
 }
 
 interface WorkerEntity {
   type: WorkerTypeId;
-  rig: AnimatedCharacterRig;
   x: number;
   z: number;
+  facingX: number;
+  walkPhase: number;
+  moving: boolean;
   carrying: ProduceId[];
   targetProduce: ProduceId | null;
   state: 'idle' | 'to_crate' | 'to_display' | 'patrol';
@@ -97,79 +95,87 @@ interface WorkerEntity {
   patrolDir: number;
 }
 
-interface Particle {
-  mesh: THREE.Mesh;
+interface Particle2D {
   active: boolean;
+  x: number;
+  z: number;
+  yOffset: number;
   vx: number;
   vy: number;
   vz: number;
   life: number;
   maxLife: number;
+  kind: 'coin' | 'sparkle';
+  color: string;
 }
 
-// Reusable scratch vectors (zero GC in render loop)
-const _camTarget = new THREE.Vector3();
-const _camDesired = new THREE.Vector3();
-
-function detectSoftwareWebGL(): boolean {
-  try {
-    const gl = document.createElement('canvas').getContext('webgl2');
-    if (!gl) return true;
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-    const gpu = String(gl.getParameter(param) || '');
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
-  } catch {
-    return true;
-  }
+interface FloatingPopup {
+  x: number;
+  z: number;
+  yOffset: number;
+  text: string;
+  color: string;
+  life: number;
+  maxLife: number;
 }
+
+const INK = '#1B2D20';
+const PX_PER_M = 64; // world meters -> base 2D screen pixels
 
 export class FeriaGameEngine {
   private container: HTMLElement;
   private onHudUpdate: (snapshot: HudSnapshot) => void;
-  private renderer: THREE.WebGLRenderer;
-  private scene: THREE.Scene;
-  private camera: THREE.PerspectiveCamera;
-  private sunLight: THREE.DirectionalLight;
-  private world: MarketWorldRefs;
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+  private logoImg: HTMLImageElement;
+  private logoLoaded = false;
+  private staticBgCanvas: HTMLCanvasElement;
   private audio = new FeriaAudio();
-  private isSoftwareGl: boolean;
 
   private phase: GamePhase = 'title';
   private save: SaveData;
   private settings: GameSettings = { ...DEFAULT_SETTINGS };
 
+  // World collision state
+  private obstacles: AABB[] = [];
+  private playBounds: AABB = { minX: -7.2, maxX: 7.2, minZ: -5.2, maxZ: 6.2 };
+
   // Player state
-  private playerRig: AnimatedCharacterRig;
   private playerX = PLAYER_SPAWN_POS.x;
   private playerZ = PLAYER_SPAWN_POS.z;
-  private playerYaw = 0;
+  private playerFacingX = 1;
+  private playerWalkPhase = 0;
+  private playerMoving = false;
   private playerCarrying: ProduceId[] = [];
   private restockTimer = 0;
   private pickupBounce = 0;
 
-  // Input state
+  // Input & 2D Camera state
   private keys = new Set<string>();
   private joyX = 0;
   private joyY = 0;
   private sprintHeld = false;
-  private cameraYawOffset = 0;
-  private cameraZoomPreset = 0; // 0 = default, 1 = closer, 2 = wider
+  private camX = -4.6;
+  private camZ = -1.6;
+  private camZoom = 0.84;
+  private cameraPanOffsetX = 0;
+  private cameraZoomPreset = 0;
   private isDraggingCamera = false;
   private dragStartX = 0;
-  private dragStartYaw = 0;
+  private dragStartPan = 0;
 
   // Dynamic entities
   private customers: CustomerEntity[] = [];
   private nextCustomerId = 1;
   private spawnTimer = 2.0;
   private workers = new Map<WorkerTypeId, WorkerEntity>();
-  private particles: Particle[] = [];
+  private particles: Particle2D[] = [];
   private particleCursor = 0;
+  private popups: FloatingPopup[] = [];
 
   // Loop & timers
   private frameId = 0;
+  private delayTimerId = 0;
   private disposed = false;
   private lastTimestamp = 0;
   private elapsed = 0;
@@ -189,91 +195,36 @@ export class FeriaGameEngine {
     this.container = container;
     this.settings = { ...initialSettings };
     this.onHudUpdate = onHudUpdate;
-    this.isSoftwareGl = detectSoftwareWebGL();
 
-    // Load existing save for preview or default normal stall
     const existing = this.loadSavedProgress();
     this.save = existing || createInitialSaveData('normal', 'lili');
 
-    // Renderer
-    this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
-      powerPreference: 'high-performance',
-    });
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.94;
-    this.applyGraphicsQuality();
-    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
-    this.renderer.domElement.style.display = 'block';
-    this.renderer.domElement.style.width = '100%';
-    this.renderer.domElement.style.height = '100%';
-    container.appendChild(this.renderer.domElement);
+    // High-DPI 2D Canvas setup
+    this.canvas = document.createElement('canvas');
+    this.canvas.style.display = 'block';
+    this.canvas.style.width = '100%';
+    this.canvas.style.height = '100%';
+    container.appendChild(this.canvas);
+    this.ctx = this.canvas.getContext('2d')!;
+    this.resizeCanvas();
 
-    // Scene & coastal Valparaíso sky atmosphere
-    this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x7fc4eb);
-    this.scene.fog = new THREE.FogExp2(0x8ecbeb, 0.0115);
+    // Load user's attached Las Lilis emblem for the 2D painted stall signboard
+    this.logoImg = new Image();
+    this.logoImg.onload = () => {
+      this.logoLoaded = true;
+    };
+    this.logoImg.src = ASSET_PATHS.logo;
 
-    // Mandatory studio environment map for crisp PBR speculars
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
+    // Pre-render the colorful Valparaíso hillside, Cerro houses & cobblestone street once
+    this.staticBgCanvas = this.buildStaticBackdropCanvas();
 
-    // Camera (isometric-feel slightly elevated 3rd person perspective)
-    const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(42, aspect, 0.5, 130);
-    this.camera.position.set(0, 12.5, 16.5);
-    this.camera.lookAt(0, 1.2, 0);
-
-    // Warm Valparaíso afternoon sun + cool coastal sky hemisphere fill
-    const hemi = new THREE.HemisphereLight(0xd9f2ff, 0x8a6d4b, 0.65);
-    hemi.position.set(0, 40, 0);
-    this.scene.add(hemi);
-
-    this.sunLight = new THREE.DirectionalLight(0xfff0d4, 1.42);
-    this.sunLight.position.set(16, 26, 15);
-    this.sunLight.castShadow = !this.isSoftwareGl;
-    this.sunLight.shadow.mapSize.set(1024, 1024);
-    this.sunLight.shadow.camera.near = 2;
-    this.sunLight.shadow.camera.far = 65;
-    const d = 17;
-    this.sunLight.shadow.camera.left = -d;
-    this.sunLight.shadow.camera.right = d;
-    this.sunLight.shadow.camera.top = d;
-    this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0005;
-    this.sunLight.shadow.normalBias = 0.02;
-    this.scene.add(this.sunLight);
-
-    // Subtle warm fill rim light from the front-west
-    const rimLight = new THREE.DirectionalLight(0xffd7a8, 0.45);
-    rimLight.position.set(-14, 10, 12);
-    this.scene.add(rimLight);
-
-    // Build Valparaíso Market World
-    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    this.world = createMarketWorld(this.scene, maxAniso);
-
-    // Player character rig
-    this.playerRig = createPlayableCharacter(this.save.character);
-    this.playerRig.root.position.set(this.playerX, 0, this.playerZ);
-    this.scene.add(this.playerRig.root);
-
-    // Pooled particles (coins & sparkles)
     this.initParticlePool();
-
-    // Sync world visuals to save state
     this.syncWorldToSave();
 
-    // Pre-spawn 2 friendly ambient caseros for lively title screen
+    // Pre-spawn 3 friendly ambient caseros for a lively colorful title scene
     this.spawnCustomer();
     this.spawnCustomer();
-
-    // Pre-warm shaders on GPU
-    if (!this.isSoftwareGl) {
-      this.renderer.compile(this.scene, this.camera);
-    }
+    this.spawnCustomer();
 
     this.audio.configure(
       this.settings.soundEnabled,
@@ -287,64 +238,68 @@ export class FeriaGameEngine {
     this.tick();
   }
 
-  private initParticlePool() {
-    const coinGeo = new THREE.CylinderGeometry(0.14, 0.14, 0.05, 10);
-    coinGeo.rotateZ(Math.PI / 2);
-    const sparkleGeo = new THREE.OctahedronGeometry(0.1, 0);
-    const coinMat = new THREE.MeshStandardMaterial({
-      color: 0xffd13b,
-      emissive: 0xd69614,
-      emissiveIntensity: 0.4,
-      metalness: 0.7,
-      roughness: 0.25,
-    });
-    const sparkleMat = new THREE.MeshStandardMaterial({
-      color: 0x5be36b,
-      emissive: 0x2ea843,
-      emissiveIntensity: 0.4,
-      roughness: 0.3,
-    });
+  private resizeCanvas() {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    const q = this.settings.graphicsQuality;
+    const maxDpr = q === 'baja' ? 1 : q === 'media' ? 1.5 : 2;
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    this.canvas.width = Math.round(w * dpr);
+    this.canvas.height = Math.round(h * dpr);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
 
-    for (let i = 0; i < 60; i++) {
-      const isCoin = i < 30;
-      const mesh = new THREE.Mesh(isCoin ? coinGeo : sparkleGeo, isCoin ? coinMat : sparkleMat);
-      mesh.visible = false;
-      this.scene.add(mesh);
+  private initParticlePool() {
+    for (let i = 0; i < 70; i++) {
       this.particles.push({
-        mesh,
         active: false,
+        x: 0,
+        z: 0,
+        yOffset: 0,
         vx: 0,
         vy: 0,
         vz: 0,
         life: 0,
         maxLife: 0.6,
+        kind: 'coin',
+        color: '#FFD23F',
       });
     }
   }
 
-  private spawnParticles(x: number, y: number, z: number, count: number, kind: 'coin' | 'sparkle') {
-    const startIdx = kind === 'coin' ? 0 : 30;
-    const endIdx = kind === 'coin' ? 30 : 60;
-    let spawned = 0;
-    for (let attempt = 0; attempt < 30 && spawned < count; attempt++) {
-      const idx = startIdx + ((this.particleCursor + attempt) % (endIdx - startIdx));
-      const p = this.particles[idx];
-      if (!p.active) {
-        p.active = true;
-        p.mesh.visible = true;
-        p.mesh.position.set(x, y, z);
-        p.mesh.scale.setScalar(1);
-        const angle = Math.random() * Math.PI * 2;
-        const speed = 1.2 + Math.random() * 2.2;
-        p.vx = Math.cos(angle) * speed;
-        p.vy = 2.8 + Math.random() * 2.4;
-        p.vz = Math.sin(angle) * speed;
-        p.life = 0;
-        p.maxLife = 0.55 + Math.random() * 0.28;
-        spawned += 1;
-      }
+  private spawnParticles(x: number, z: number, count: number, kind: 'coin' | 'sparkle') {
+    const colors = kind === 'coin'
+      ? ['#FFD23F', '#FFB627', '#FFF08A']
+      : ['#5BE36B', '#FFD23F', '#FF7E47', '#49C6E5'];
+    for (let i = 0; i < count; i++) {
+      const p = this.particles[this.particleCursor];
+      this.particleCursor = (this.particleCursor + 1) % this.particles.length;
+      const angle = Math.random() * Math.PI * 2;
+      const spd = 1.1 + Math.random() * 2.2;
+      p.active = true;
+      p.x = x;
+      p.z = z;
+      p.yOffset = 22;
+      p.vx = Math.cos(angle) * spd;
+      p.vz = Math.sin(angle) * spd * 0.6;
+      p.vy = 95 + Math.random() * 85;
+      p.life = 0;
+      p.maxLife = 0.55 + Math.random() * 0.25;
+      p.kind = kind;
+      p.color = colors[i % colors.length];
     }
-    this.particleCursor = (this.particleCursor + spawned) % 30;
+  }
+
+  private spawnPopup(x: number, z: number, text: string, color = '#1F5E34') {
+    this.popups.push({
+      x,
+      z,
+      yOffset: 44,
+      text,
+      color,
+      life: 0,
+      maxLife: 1.15,
+    });
   }
 
   private bindEvents() {
@@ -354,27 +309,17 @@ export class FeriaGameEngine {
     window.addEventListener('blur', this.handleWindowBlur);
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
 
-    const canvas = this.renderer.domElement;
-    canvas.addEventListener('pointerdown', this.handleCanvasPointerDown);
+    this.canvas.addEventListener('pointerdown', this.handleCanvasPointerDown);
     window.addEventListener('pointermove', this.handleCanvasPointerMove);
     window.addEventListener('pointerup', this.handleCanvasPointerUp);
-    canvas.addEventListener('webglcontextlost', this.handleContextLost);
   }
 
-  private handleContextLost = (e: Event) => {
-    e.preventDefault();
-  };
-
   private handleResize = () => {
-    if (this.disposed) return;
-    const w = this.container.clientWidth || window.innerWidth;
-    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
-    this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
-    this.renderer.setSize(w, h);
+    if (!this.disposed) this.resizeCanvas();
   };
 
   private handleKeyDown = (e: KeyboardEvent) => {
+    this.audio.unlock(true);
     const code = e.code;
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
       if (this.phase === 'playing') e.preventDefault();
@@ -403,29 +348,28 @@ export class FeriaGameEngine {
   };
 
   private handleVisibilityChange = () => {
-    if (document.hidden) {
-      this.handleWindowBlur();
-    }
+    if (document.hidden) this.handleWindowBlur();
   };
 
   private handleCanvasPointerDown = (e: PointerEvent) => {
+    this.audio.unlock(true);
     if (this.phase !== 'playing') return;
     this.isDraggingCamera = true;
     this.dragStartX = e.clientX;
-    this.dragStartYaw = this.cameraYawOffset;
+    this.dragStartPan = this.cameraPanOffsetX;
   };
 
   private handleCanvasPointerMove = (e: PointerEvent) => {
     if (!this.isDraggingCamera || this.phase !== 'playing') return;
     const dx = e.clientX - this.dragStartX;
-    this.cameraYawOffset = THREE.MathUtils.clamp(this.dragStartYaw - dx * 0.0055, -0.75, 0.75);
+    this.cameraPanOffsetX = Math.max(-4.5, Math.min(4.5, this.dragStartPan - dx / 90));
   };
 
   private handleCanvasPointerUp = () => {
     this.isDraggingCamera = false;
   };
 
-  // --- Public API for React Shell ---
+  // --- Public API ---
 
   public hasSavedProgress(): boolean {
     return this.loadSavedProgress() !== null;
@@ -455,20 +399,19 @@ export class FeriaGameEngine {
     try {
       window.localStorage.setItem(SAVE_STORAGE_KEY, serializeSaveData(this.save));
     } catch {
-      // Ignore storage quota errors cleanly
+      // ignore
     }
   }
 
   public startNewGame(difficulty: DifficultyId, character: CharacterId) {
-    this.audio.unlock();
+    this.audio.unlock(false);
     this.audio.playUpgrade();
     this.save = createInitialSaveData(difficulty, character);
     this.gameOverReason = undefined;
     this.resetSessionEntities();
-    this.rebuildPlayerRig(character);
     this.syncWorldToSave();
     this.phase = 'playing';
-    this.cameraYawOffset = 0;
+    this.cameraPanOffsetX = 0;
     this.spawnCustomer();
     this.spawnCustomer();
     this.persistSave();
@@ -477,18 +420,15 @@ export class FeriaGameEngine {
   }
 
   public continueGame() {
-    this.audio.unlock();
+    this.audio.unlock(false);
     this.audio.playClick();
     const saved = this.loadSavedProgress();
-    if (saved) {
-      this.save = saved;
-    }
+    if (saved) this.save = saved;
     this.gameOverReason = undefined;
     this.resetSessionEntities();
-    this.rebuildPlayerRig(this.save.character);
     this.syncWorldToSave();
     this.phase = 'playing';
-    this.cameraYawOffset = 0;
+    this.cameraPanOffsetX = 0;
     this.spawnCustomer();
     this.spawnCustomer();
     this.showToast(`¡De vuelta en la feria! Nivel ${this.save.level}`, 'info');
@@ -497,12 +437,9 @@ export class FeriaGameEngine {
 
   public setPhase(next: GamePhase) {
     if (next === 'playing') {
-      this.audio.unlock();
+      this.audio.unlock(false);
       this.keys.clear();
-    } else if (next === 'paused') {
-      this.persistSave();
-      this.keys.clear();
-    } else if (next === 'title') {
+    } else {
       this.persistSave();
       this.keys.clear();
     }
@@ -513,34 +450,13 @@ export class FeriaGameEngine {
   public updateSettings(next: GameSettings) {
     this.settings = { ...next };
     this.audio.configure(next.soundEnabled, next.musicEnabled, next.sfxVolume);
-    this.applyGraphicsQuality();
-  }
-
-  private applyGraphicsQuality() {
-    if (this.isSoftwareGl) {
-      this.renderer.setPixelRatio(1);
-      this.renderer.shadowMap.enabled = false;
-      return;
-    }
-    const q = this.settings.graphicsQuality;
-    const isMobile = window.innerWidth < 768;
-    if (q === 'baja') {
-      this.renderer.setPixelRatio(1);
-      this.renderer.shadowMap.enabled = false;
-    } else if (q === 'media' || (q === 'auto' && isMobile)) {
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-      this.renderer.shadowMap.enabled = true;
-      this.renderer.shadowMap.type = THREE.PCFShadowMap;
-    } else {
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      this.renderer.shadowMap.enabled = true;
-      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    }
+    this.resizeCanvas();
   }
 
   public setJoystickVector(x: number, y: number) {
-    this.joyX = THREE.MathUtils.clamp(x, -1, 1);
-    this.joyY = THREE.MathUtils.clamp(y, -1, 1);
+    this.audio.unlock(true);
+    this.joyX = Math.max(-1, Math.min(1, x));
+    this.joyY = Math.max(-1, Math.min(1, y));
   }
 
   public setSprintHeld(held: boolean) {
@@ -549,13 +465,13 @@ export class FeriaGameEngine {
 
   public cycleCameraZoom() {
     this.cameraZoomPreset = (this.cameraZoomPreset + 1) % 3;
-    this.cameraYawOffset = 0;
+    this.cameraPanOffsetX = 0;
     this.audio.playClick();
   }
 
   public triggerPrimaryAction() {
     if (this.phase !== 'playing') return;
-    this.audio.unlock();
+    this.audio.unlock(true);
     const prox = this.proximity;
     if (prox.type === 'checkout') {
       const front = this.getFrontQueueCustomer();
@@ -568,20 +484,16 @@ export class FeriaGameEngine {
       }
       return;
     }
-
     if (prox.type === 'buy_stock' && prox.produceId) {
       this.buyWholesaleStock(prox.produceId, 10);
       return;
     }
-
     if (prox.type === 'pickup_crate' && prox.produceId) {
       this.tryPickupFromCrate(prox.produceId, true);
       return;
     }
-
     if (prox.type === 'restock_display' && prox.produceId) {
       this.tryRestockDisplay(prox.produceId, true);
-      return;
     }
   }
 
@@ -595,12 +507,10 @@ export class FeriaGameEngine {
     this.save.money -= cost;
     this.save.storageStock[produceId] = (this.save.storageStock[produceId] || 0) + qty;
     this.audio.playPickup();
-    const crate = this.world.storageCrates.get(produceId);
-    if (crate) {
-      this.spawnParticles(crate.x, 1.0, crate.z, 8, 'sparkle');
-    }
+    const slot = PRODUCE_SLOTS[PRODUCE_MAP[produceId].slotIndex];
+    this.spawnParticles(slot.crateX, slot.crateZ, 9, 'sparkle');
+    this.spawnPopup(slot.crateX, slot.crateZ, `+${qty} bodega`, '#1F5E34');
     this.showToast(`+${qty} ${PRODUCE_MAP[produceId].name} en bodega`, 'success');
-    this.syncProduceStacks();
     this.persistSave();
     this.emitHud();
     return true;
@@ -625,10 +535,8 @@ export class FeriaGameEngine {
     this.save.storageStock[produceId] = 12;
     this.audio.playUpgrade();
     this.syncWorldToSave();
-    const stand = this.world.displayStands.get(produceId);
-    if (stand) {
-      this.spawnParticles(stand.x, 1.1, stand.z, 14, 'sparkle');
-    }
+    const slot = PRODUCE_SLOTS[prod.slotIndex];
+    this.spawnParticles(slot.displayX, slot.displayZ, 16, 'sparkle');
     this.showToast(`¡Nuevo producto: ${prod.name}!`, 'success');
     this.checkMissionCompletion();
     this.persistSave();
@@ -665,7 +573,7 @@ export class FeriaGameEngine {
     else if (kind === 'decor') u.decorLevel += 1;
 
     this.audio.playUpgrade();
-    this.spawnParticles(this.playerX, 1.5, this.playerZ, 14, 'coin');
+    this.spawnParticles(this.playerX, this.playerZ, 16, 'coin');
     this.syncWorldToSave();
 
     const labels: Record<typeof kind, string> = {
@@ -712,98 +620,61 @@ export class FeriaGameEngine {
 
   public clearCarryingStack() {
     if (this.playerCarrying.length === 0) return;
-    // Return carried items back to their storage crates so nothing is wasted
     for (const id of this.playerCarrying) {
       this.save.storageStock[id] = (this.save.storageStock[id] || 0) + 1;
     }
     this.playerCarrying = [];
-    this.syncPlayerCarryVisuals();
-    this.syncProduceStacks();
     this.audio.playClick();
     this.showToast('Verduras devueltas a bodega', 'info');
     this.emitHud();
   }
 
-  // --- Internal World Synchronization ---
-
-  private rebuildPlayerRig(characterId: CharacterId) {
-    this.scene.remove(this.playerRig.root);
-    this.playerRig = createPlayableCharacter(characterId);
-    this.playerRig.root.position.set(this.playerX, 0, this.playerZ);
-    this.scene.add(this.playerRig.root);
-    this.syncPlayerCarryVisuals();
-  }
+  // --- World Sync ---
 
   private resetSessionEntities() {
     this.playerX = PLAYER_SPAWN_POS.x;
     this.playerZ = PLAYER_SPAWN_POS.z;
-    this.playerYaw = 0;
+    this.playerFacingX = 1;
     this.playerCarrying = [];
-    this.syncPlayerCarryVisuals();
-
-    for (const c of this.customers) {
-      this.scene.remove(c.rig.root);
-    }
     this.customers = [];
-    this.spawnTimer = 1.6;
-
-    for (const w of this.workers.values()) {
-      this.scene.remove(w.rig.root);
-    }
+    this.spawnTimer = 1.5;
     this.workers.clear();
+    this.popups = [];
   }
 
   private syncWorldToSave() {
-    this.world.updateExpansionVisibility(
-      this.save.upgrades.stallTier,
-      this.save.unlockedProduce,
-      this.save.upgrades.decorLevel,
-    );
-    this.syncProduceStacks();
-    this.syncWorkersToSave();
-  }
+    const tier = this.save.upgrades.stallTier;
+    this.playBounds.minX = tier >= 2 ? -12.1 : -7.2;
+    this.playBounds.maxX = tier >= 3 ? 12.1 : 7.2;
 
-  private syncProduceStacks() {
+    this.obstacles = [
+      {
+        minX: REGISTER_POS.x - 1.0,
+        maxX: REGISTER_POS.x + 1.0,
+        minZ: REGISTER_POS.z - 0.7,
+        maxZ: REGISTER_POS.z + 0.7,
+      },
+    ];
+
+    const unlockedSet = new Set(this.save.unlockedProduce);
     for (const prod of PRODUCE_LIST) {
-      const stand = this.world.displayStands.get(prod.id)!;
-      const dCount = this.save.displayStock[prod.id] || 0;
-      if (stand.renderedCount !== dCount) {
-        syncProduceVisualStack(stand.itemsGroup, prod.id, dCount, 12);
-        stand.renderedCount = dCount;
-      }
-
-      const crate = this.world.storageCrates.get(prod.id)!;
-      const cCount = this.save.storageStock[prod.id] || 0;
-      if (crate.renderedCount !== cCount) {
-        syncProduceVisualStack(crate.itemsGroup, prod.id, cCount, 9);
-        crate.renderedCount = cCount;
-      }
+      if (!unlockedSet.has(prod.id) || prod.requiredTier > tier) continue;
+      const slot = PRODUCE_SLOTS[prod.slotIndex];
+      this.obstacles.push({
+        minX: slot.displayX - 0.68,
+        maxX: slot.displayX + 0.68,
+        minZ: slot.displayZ - 0.54,
+        maxZ: slot.displayZ + 0.54,
+      });
+      this.obstacles.push({
+        minX: slot.crateX - 0.54,
+        maxX: slot.crateX + 0.54,
+        minZ: slot.crateZ - 0.48,
+        maxZ: slot.crateZ + 0.48,
+      });
     }
-  }
 
-  private syncPlayerCarryVisuals() {
-    const anchor = this.playerRig.carryAnchor;
-    while (anchor.children.length > 0) {
-      anchor.remove(anchor.children[anchor.children.length - 1]);
-    }
-    this.playerCarrying.forEach((id, i) => {
-      const mesh = createProduceMesh(id, 0.92);
-      mesh.position.set(0, i * 0.21, 0);
-      mesh.rotation.y = i * 0.7;
-      anchor.add(mesh);
-    });
-  }
-
-  private syncWorkerCarryVisuals(worker: WorkerEntity) {
-    const anchor = worker.rig.carryAnchor;
-    while (anchor.children.length > 0) {
-      anchor.remove(anchor.children[anchor.children.length - 1]);
-    }
-    worker.carrying.forEach((id, i) => {
-      const mesh = createProduceMesh(id, 0.88);
-      mesh.position.set(0, i * 0.2, 0);
-      anchor.add(mesh);
-    });
+    this.syncWorkersToSave();
   }
 
   private syncWorkersToSave() {
@@ -811,7 +682,6 @@ export class FeriaGameEngine {
       const shouldExist = this.save.workers[type].hired;
       const exists = this.workers.has(type);
       if (shouldExist && !exists) {
-        const rig = createWorkerCharacter(type);
         let startX = -3.2;
         let startZ = -2.4;
         if (type === 'cajero') {
@@ -819,15 +689,15 @@ export class FeriaGameEngine {
           startZ = REGISTER_OPERATOR_POS.z;
         } else if (type === 'bodeguero') {
           startX = 0;
-          startZ = -3.2;
+          startZ = -3.15;
         }
-        rig.root.position.set(startX, 0, startZ);
-        this.scene.add(rig.root);
         this.workers.set(type, {
           type,
-          rig,
           x: startX,
           z: startZ,
+          facingX: 1,
+          walkPhase: 0,
+          moving: false,
           carrying: [],
           targetProduce: null,
           state: type === 'bodeguero' ? 'patrol' : 'idle',
@@ -835,14 +705,12 @@ export class FeriaGameEngine {
           patrolDir: 1,
         });
       } else if (!shouldExist && exists) {
-        const w = this.workers.get(type)!;
-        this.scene.remove(w.rig.root);
         this.workers.delete(type);
       }
     });
   }
 
-  // --- Core Simulation Loop ---
+  // --- Simulation Loop ---
 
   private tick = () => {
     if (this.disposed) return;
@@ -850,7 +718,6 @@ export class FeriaGameEngine {
     const rawDt = (now - this.lastTimestamp) / 1000;
     this.lastTimestamp = now;
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
-
     this.elapsed += dt;
 
     if (this.phase === 'title') {
@@ -866,9 +733,7 @@ export class FeriaGameEngine {
 
       if (this.toastTimer > 0) {
         this.toastTimer -= dt;
-        if (this.toastTimer <= 0) {
-          this.activeToast = null;
-        }
+        if (this.toastTimer <= 0) this.activeToast = null;
       }
 
       this.autoSaveTimer += dt;
@@ -883,87 +748,54 @@ export class FeriaGameEngine {
         this.emitHud();
       }
     } else {
-      // Paused or GameOver: gentle visual coin spin without advancing simulation
-      this.updateParticles(dt * 0.2);
+      this.updateParticles(dt * 0.25);
     }
 
-    // Animate register coin indicator
-    const hasQueue = this.getFrontQueueCustomer() !== null;
-    this.world.registerCoinGlow.visible = hasQueue && this.phase === 'playing';
-    if (this.world.registerCoinGlow.visible) {
-      this.world.registerCoinGlow.rotation.y += dt * 3.2;
-      this.world.registerCoinGlow.position.y = 2.25 + Math.sin(this.elapsed * 4.5) * 0.14;
-    }
-
-    this.renderer.render(this.scene, this.camera);
-
-    if (this.isSoftwareGl) {
-      this.afterDraw(this.tick);
-    } else {
-      this.frameId = window.requestAnimationFrame(this.tick);
-    }
+    this.render2D();
+    // Give the compositor an 8ms idle commit window (still < 16.6ms for 60Hz vsync on real displays)
+    this.delayTimerId = window.setTimeout(() => {
+      if (!this.disposed) this.frameId = window.requestAnimationFrame(this.tick);
+    }, 8);
   };
 
-  private afterDraw(cb: () => void) {
-    const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    if (!gl || typeof gl.fenceSync !== 'function') {
-      this.frameId = window.setTimeout(cb, 80);
-      return;
-    }
-    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-    gl.flush();
-    const poll = () => {
-      if (this.disposed) return;
-      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
-      if (state === gl.UNSIGNALED) {
-        this.frameId = window.setTimeout(poll, 5);
-      } else {
-        if (sync) gl.deleteSync(sync);
-        this.frameId = window.setTimeout(cb, 80);
-      }
-    };
-    this.frameId = window.setTimeout(poll, 5);
-  }
-
-  private updateTitleCamera(_dt: number) {
-    // Frame Puesto LAS LILIS cleanly to the right of the left-anchored Title card on desktop,
-    // and centered on portrait mobile, showcasing the signboard, vegetables & colorful Valparaíso houses!
-    const t = this.elapsed * 0.22;
-    const isWide = this.camera.aspect > 1.1;
-    const xBias = isWide ? -4.2 : 0;
-    const cx = xBias + Math.sin(t) * 3.4;
-    const cz = isWide ? 16.5 + Math.cos(t * 0.6) * 1.0 : 21.0;
-    const cy = isWide ? 7.6 + Math.sin(t * 0.45) * 0.45 : 9.4;
-    this.camera.position.set(cx, cy, cz);
-    this.camera.lookAt(xBias * 0.85, 2.2, -3.2);
+  private updateTitleCamera(dt: number) {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    const isWide = w / h > 1.15;
+    const targetX = (isWide ? -4.7 : 0) + Math.sin(this.elapsed * 0.35) * 0.55;
+    const targetZ = isWide ? -1.65 : -1.5;
+    const fitZoomW = isWide ? w / 1640 : w / 920;
+    const fitZoomH = h / 1040;
+    const targetZoom = isWide
+      ? Math.max(0.68, Math.min(0.88, Math.min(fitZoomW, fitZoomH)))
+      : Math.max(0.42, Math.min(0.62, fitZoomW));
+    const k = 1 - Math.exp(-5 * dt);
+    this.camX += (targetX - this.camX) * k;
+    this.camZ += (targetZ - this.camZ) * k;
+    this.camZoom += (targetZoom - this.camZoom) * k;
   }
 
   private updatePlayCamera(dt: number) {
-    const portraitFactor = this.camera.aspect < 0.85 ? 1.48 : 1.0;
-    const baseDist = this.cameraZoomPreset === 0 ? 11.8 : this.cameraZoomPreset === 1 ? 9.0 : 14.8;
-    const baseHeight = this.cameraZoomPreset === 0 ? 10.2 : this.cameraZoomPreset === 1 ? 8.0 : 12.6;
-    const zoomDist = baseDist * portraitFactor;
-    const zoomHeight = baseHeight * (this.camera.aspect < 0.85 ? 1.32 : 1.0);
-
-    const sinY = Math.sin(this.cameraYawOffset);
-    const cosY = Math.cos(this.cameraYawOffset);
-
-    _camDesired.set(
-      this.playerX * 0.72 + sinY * zoomDist,
-      zoomHeight,
-      this.playerZ * 0.55 + cosY * zoomDist,
-    );
-    _camTarget.set(this.playerX * 0.68, 1.1, this.playerZ * 0.45 - 1.2);
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    const isPortrait = w < h * 0.85;
+    const baseZoom = isPortrait
+      ? Math.max(0.48, Math.min(0.62, w / 700))
+      : Math.max(0.74, Math.min(0.92, Math.min(w / 1480, h / 960)));
+    const presetMult = this.cameraZoomPreset === 0 ? 1.0 : this.cameraZoomPreset === 1 ? 1.18 : 0.82;
+    const targetZoom = baseZoom * presetMult;
+    const targetX = this.playerX * (isPortrait ? 0.82 : 0.55) + this.cameraPanOffsetX;
+    const targetZ = this.playerZ * 0.38 - (isPortrait ? 1.15 : 1.45);
 
     const k = 1 - Math.exp(-7.5 * dt);
-    this.camera.position.lerp(_camDesired, k);
-    this.camera.lookAt(_camTarget);
+    this.camX += (targetX - this.camX) * k;
+    this.camZ += (targetZ - this.camZ) * k;
+    this.camZoom += (targetZoom - this.camZoom) * k;
   }
 
   private updatePlayer(dt: number) {
     let moveX = this.joyX;
     let moveZ = this.joyY;
-
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) moveX -= 1;
     if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) moveX += 1;
     if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) moveZ -= 1;
@@ -971,73 +803,39 @@ export class FeriaGameEngine {
 
     const mag = Math.hypot(moveX, moveZ);
     const sprinting = this.sprintHeld || this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
-    let actualSpeed = 0;
 
     if (mag > 0.08) {
       const clampedMag = Math.min(1, mag);
       const nx = moveX / mag;
       const nz = moveZ / mag;
-
-      // Rotate movement vector by camera yaw offset so controls always match screen directions!
-      const cosY = Math.cos(this.cameraYawOffset);
-      const sinY = Math.sin(this.cameraYawOffset);
-      const worldDirX = nx * cosY + nz * sinY;
-      const worldDirZ = -nx * sinY + nz * cosY;
-
       const speed = getPlayerMoveSpeed(this.save.upgrades, sprinting) * clampedMag;
       const nextPos = resolveCircleAABBCollision(
-        this.playerX + worldDirX * speed * dt,
-        this.playerZ + worldDirZ * speed * dt,
+        this.playerX + nx * speed * dt,
+        this.playerZ + nz * speed * dt,
         0.46,
-        this.world.obstacles,
-        this.world.playBounds,
+        this.obstacles,
+        this.playBounds,
       );
-
-      actualSpeed = Math.hypot(nextPos.x - this.playerX, nextPos.z - this.playerZ) / Math.max(dt, 0.001);
+      const movedDist = Math.hypot(nextPos.x - this.playerX, nextPos.z - this.playerZ);
       this.playerX = nextPos.x;
       this.playerZ = nextPos.z;
-
-      const targetYaw = Math.atan2(worldDirX, worldDirZ);
-      let diff = targetYaw - this.playerYaw;
-      while (diff > Math.PI) diff -= Math.PI * 2;
-      while (diff < -Math.PI) diff += Math.PI * 2;
-      this.playerYaw += diff * (1 - Math.exp(-14 * dt));
-    }
-
-    this.playerRig.root.position.set(this.playerX, 0, this.playerZ);
-    this.playerRig.root.rotation.y = this.playerYaw;
-
-    // Subtle squash-and-stretch feedback on pickup/restock
-    if (this.pickupBounce > 0) {
-      this.pickupBounce = Math.max(0, this.pickupBounce - dt * 5.5);
-      const s = 1 + Math.sin(this.pickupBounce * Math.PI) * 0.14;
-      this.playerRig.bodyGroup.scale.set(2 - s, s, 2 - s);
+      if (Math.abs(nx) > 0.15) this.playerFacingX = nx > 0 ? 1 : -1;
+      this.playerMoving = movedDist > 0.002;
+      this.playerWalkPhase += (movedDist / Math.max(dt, 0.001)) * dt * 3.1;
     } else {
-      this.playerRig.bodyGroup.scale.set(1, 1, 1);
+      this.playerMoving = false;
     }
 
-    animateCharacterRig(
-      this.playerRig,
-      actualSpeed,
-      dt,
-      this.playerCarrying.length > 0,
-    );
+    if (this.pickupBounce > 0) {
+      this.pickupBounce = Math.max(0, this.pickupBounce - dt * 5.2);
+    }
   }
 
   private updateProximityAndAutoActions(dt: number) {
     this.restockTimer = Math.max(0, this.restockTimer - dt);
-
-    // Clear highlight rings
-    for (const s of this.world.displayStands.values()) {
-      (s.highlightRing.material as THREE.MeshBasicMaterial).opacity = 0;
-    }
-    for (const c of this.world.storageCrates.values()) {
-      (c.highlightRing.material as THREE.MeshBasicMaterial).opacity = 0;
-    }
-
     let nextProx: ProximityAction = { type: 'none', label: '' };
 
-    // 1. Check Cash Register proximity
+    // 1. Register proximity
     const regDist = Math.hypot(
       this.playerX - REGISTER_OPERATOR_POS.x,
       this.playerZ - REGISTER_OPERATOR_POS.z,
@@ -1063,13 +861,14 @@ export class FeriaGameEngine {
       return;
     }
 
-    // 2. Check nearest visible Display Stand
+    // 2. Display stands
     let closestStandDist = 1.68;
     let closestStandId: ProduceId | null = null;
     for (const id of this.save.unlockedProduce) {
-      const stand = this.world.displayStands.get(id);
-      if (!stand || !stand.group.visible) continue;
-      const dist = Math.hypot(this.playerX - stand.x, this.playerZ - stand.z);
+      const prod = PRODUCE_MAP[id];
+      if (prod.requiredTier > this.save.upgrades.stallTier) continue;
+      const slot = PRODUCE_SLOTS[prod.slotIndex];
+      const dist = Math.hypot(this.playerX - slot.displayX, this.playerZ - slot.displayZ);
       if (dist < closestStandDist) {
         closestStandDist = dist;
         closestStandId = id;
@@ -1077,33 +876,29 @@ export class FeriaGameEngine {
     }
 
     if (closestStandId) {
-      const stand = this.world.displayStands.get(closestStandId)!;
       const maxCap = getDisplayMaxCapacity(this.save.upgrades);
       const currentStock = this.save.displayStock[closestStandId] || 0;
-      const hasMatching = this.playerCarrying.includes(closestStandId);
-      if (hasMatching && currentStock < maxCap) {
-        (stand.highlightRing.material as THREE.MeshBasicMaterial).opacity = 0.72;
+      if (this.playerCarrying.includes(closestStandId) && currentStock < maxCap) {
         nextProx = {
           type: 'restock_display',
           label: `Reponer ${PRODUCE_MAP[closestStandId].name}`,
           sublabel: `${currentStock}/${maxCap}`,
           produceId: closestStandId,
         };
-        if (this.restockTimer <= 0) {
-          this.tryRestockDisplay(closestStandId, false);
-        }
+        if (this.restockTimer <= 0) this.tryRestockDisplay(closestStandId, false);
         this.proximity = nextProx;
         return;
       }
     }
 
-    // 3. Check nearest visible Storage Crate
+    // 3. Storage crates
     let closestCrateDist = 1.65;
     let closestCrateId: ProduceId | null = null;
     for (const id of this.save.unlockedProduce) {
-      const crate = this.world.storageCrates.get(id);
-      if (!crate || !crate.group.visible) continue;
-      const dist = Math.hypot(this.playerX - crate.x, this.playerZ - crate.z);
+      const prod = PRODUCE_MAP[id];
+      if (prod.requiredTier > this.save.upgrades.stallTier) continue;
+      const slot = PRODUCE_SLOTS[prod.slotIndex];
+      const dist = Math.hypot(this.playerX - slot.crateX, this.playerZ - slot.crateZ);
       if (dist < closestCrateDist) {
         closestCrateDist = dist;
         closestCrateId = id;
@@ -1111,11 +906,8 @@ export class FeriaGameEngine {
     }
 
     if (closestCrateId) {
-      const crate = this.world.storageCrates.get(closestCrateId)!;
       const stock = this.save.storageStock[closestCrateId] || 0;
       const maxCarry = getMaxCarryCapacity(this.save.upgrades);
-      (crate.highlightRing.material as THREE.MeshBasicMaterial).opacity = 0.75;
-
       if (stock <= 0) {
         const packCost = getWholesalePackCost(closestCrateId, 10, this.save.difficulty);
         nextProx = {
@@ -1132,14 +924,9 @@ export class FeriaGameEngine {
           sublabel: `Bodega: ${stock}`,
           produceId: closestCrateId,
         };
-        if (this.restockTimer <= 0) {
-          this.tryPickupFromCrate(closestCrateId, false);
-        }
+        if (this.restockTimer <= 0) this.tryPickupFromCrate(closestCrateId, false);
       } else {
-        nextProx = {
-          type: 'none',
-          label: 'Brazos llenos · Lleva al exhibidor',
-        };
+        nextProx = { type: 'none', label: 'Brazos llenos · Lleva al exhibidor' };
       }
     }
 
@@ -1153,21 +940,18 @@ export class FeriaGameEngine {
 
     const count = burst ? Math.min(2, available, maxCarry - this.playerCarrying.length) : 1;
     this.save.storageStock[produceId] -= count;
-    for (let i = 0; i < count; i++) {
-      this.playerCarrying.push(produceId);
-    }
+    for (let i = 0; i < count; i++) this.playerCarrying.push(produceId);
     this.restockTimer = getRestockCooldown(this.save.difficulty, this.save.upgrades);
     this.pickupBounce = 1;
     this.audio.playPickup();
-    this.syncPlayerCarryVisuals();
-    this.syncProduceStacks();
+    const slot = PRODUCE_SLOTS[PRODUCE_MAP[produceId].slotIndex];
+    this.spawnParticles(slot.crateX, slot.crateZ, 4, 'sparkle');
     this.emitHud();
   }
 
   private tryRestockDisplay(produceId: ProduceId, burst: boolean) {
     const maxCap = getDisplayMaxCapacity(this.save.upgrades);
-    const cur = this.save.displayStock[produceId] || 0;
-    if (cur >= maxCap) return;
+    if ((this.save.displayStock[produceId] || 0) >= maxCap) return;
 
     const maxTransfer = burst ? 2 : 1;
     let moved = 0;
@@ -1183,12 +967,8 @@ export class FeriaGameEngine {
       this.restockTimer = getRestockCooldown(this.save.difficulty, this.save.upgrades);
       this.pickupBounce = 1;
       this.audio.playRestock();
-      const stand = this.world.displayStands.get(produceId);
-      if (stand) {
-        this.spawnParticles(stand.x, 1.15, stand.z, 5, 'sparkle');
-      }
-      this.syncPlayerCarryVisuals();
-      this.syncProduceStacks();
+      const slot = PRODUCE_SLOTS[PRODUCE_MAP[produceId].slotIndex];
+      this.spawnParticles(slot.displayX, slot.displayZ, 6, 'sparkle');
       this.checkMissionCompletion();
       this.emitHud();
     }
@@ -1213,15 +993,10 @@ export class FeriaGameEngine {
 
     const archetype = this.pickArchetype();
     const cfg = CUSTOMER_ARCHETYPES[archetype];
-    const rig = createCustomerCharacter(archetype);
-
     const fromLeft = Math.random() < 0.5;
-    const startX = fromLeft ? -16.5 : 16.5;
-    const startZ = 6.2 + Math.random() * 2.1;
-    rig.root.position.set(startX, 0, startZ);
-    this.scene.add(rig.root);
+    const startX = fromLeft ? -14.5 : 14.5;
+    const startZ = 5.4 + Math.random() * 1.4;
 
-    // Build shopping wishlist from unlocked produce
     const baseItems =
       cfg.minItems + Math.floor(Math.random() * (cfg.maxItems - cfg.minItems + 1));
     const itemCount = Math.max(1, Math.min(6, Math.round(baseItems * diff.demandMultiplier)));
@@ -1232,18 +1007,20 @@ export class FeriaGameEngine {
     }
 
     const firstWant = wishlist.shift() || unlocked[0];
-    const stand = this.world.displayStands.get(firstWant)!;
+    const slot = PRODUCE_SLOTS[PRODUCE_MAP[firstWant].slotIndex];
     const maxPatience = cfg.patienceSec * diff.patienceMultiplier;
 
-    const customer: CustomerEntity = {
+    this.customers.push({
       id: this.nextCustomerId++,
       archetype,
-      rig,
       x: startX,
       z: startZ,
-      targetX: stand.x + (Math.random() - 0.5) * 0.4,
-      targetZ: stand.z + 1.25,
-      exitX: fromLeft ? 18.0 : -18.0,
+      facingX: fromLeft ? 1 : -1,
+      walkPhase: Math.random() * Math.PI * 2,
+      moving: true,
+      targetX: slot.displayX + (Math.random() - 0.5) * 0.4,
+      targetZ: slot.displayZ + 1.25,
+      exitX: fromLeft ? 16.0 : -16.0,
       state: 'shopping',
       wishlist,
       bag: [],
@@ -1253,22 +1030,7 @@ export class FeriaGameEngine {
       waitStockTimer: 0,
       checkoutProgress: 0,
       bubbleTimer: 0,
-    };
-
-    this.customers.push(customer);
-  }
-
-  private setCustomerBubble(c: CustomerEntity, text: string, bgColor: string, duration = 2.6) {
-    if (c.bubble) {
-      c.rig.root.remove(c.bubble);
-      c.bubble.material.map?.dispose();
-      c.bubble.material.dispose();
-    }
-    const sp = createEmotionSprite(text, bgColor);
-    sp.position.set(0, 2.52, 0);
-    c.rig.root.add(sp);
-    c.bubble = sp;
-    c.bubbleTimer = duration;
+    });
   }
 
   private getQueueCustomers(): CustomerEntity[] {
@@ -1308,12 +1070,13 @@ export class FeriaGameEngine {
 
     c.state = 'leaving_happy';
     c.targetX = c.exitX;
-    c.targetZ = 7.4;
-    if (c.rig.patienceBarGroup) c.rig.patienceBarGroup.visible = false;
-    this.setCustomerBubble(c, `+${formatCLP(total)}`, '#d6f7c8', 2.4);
+    c.targetZ = 6.3;
+    c.bubble = { text: `+${formatCLP(total)}`, bg: '#D6F8CA' };
+    c.bubbleTimer = 2.4;
 
     this.audio.playCashRegister();
-    this.spawnParticles(REGISTER_POS.x, 1.6, REGISTER_POS.z, 12, 'coin');
+    this.spawnParticles(REGISTER_POS.x, REGISTER_POS.z, 14, 'coin');
+    this.spawnPopup(REGISTER_POS.x, REGISTER_POS.z, `+${formatCLP(total)}`, '#1F5E34');
 
     if (lv.leveledUp) {
       this.audio.playLevelUp();
@@ -1327,9 +1090,9 @@ export class FeriaGameEngine {
     const diff = DIFFICULTIES[this.save.difficulty];
     c.state = 'leaving_angry';
     c.targetX = c.exitX;
-    c.targetZ = 7.6;
-    if (c.rig.patienceBarGroup) c.rig.patienceBarGroup.visible = false;
-    this.setCustomerBubble(c, reason, '#ffd2cc', 2.8);
+    c.targetZ = 6.5;
+    c.bubble = { text: reason, bg: '#FFD4CE' };
+    c.bubbleTimer = 2.6;
 
     this.save.angryWalkouts += 1;
     this.save.reputation = Math.max(0, this.save.reputation - (this.save.difficulty === 'dificil' ? 12 : 6));
@@ -1355,13 +1118,11 @@ export class FeriaGameEngine {
 
   private updateCustomers(dt: number, titleAmbientOnly: boolean) {
     const diff = DIFFICULTIES[this.save.difficulty];
-
-    // Spawn new caseros
     this.spawnTimer -= dt;
     const cap = titleAmbientOnly ? 4 : diff.maxCustomers;
     if (this.spawnTimer <= 0 && this.customers.length < cap) {
       this.spawnCustomer();
-      this.spawnTimer = titleAmbientOnly ? 3.5 : diff.spawnIntervalSec * (0.85 + Math.random() * 0.3);
+      this.spawnTimer = titleAmbientOnly ? 3.2 : diff.spawnIntervalSec * (0.85 + Math.random() * 0.3);
     }
 
     const queue = this.getQueueCustomers();
@@ -1372,90 +1133,62 @@ export class FeriaGameEngine {
 
       if (c.bubble && c.bubbleTimer > 0) {
         c.bubbleTimer -= dt;
-        if (c.bubbleTimer <= 0) {
-          c.rig.root.remove(c.bubble);
-          c.bubble.material.map?.dispose();
-          c.bubble.material.dispose();
-          c.bubble = undefined;
-        }
+        if (c.bubbleTimer <= 0) c.bubble = undefined;
       }
 
-      // Queue target slots line up neatly along +Z/+X from register
       if (c.state === 'queuing') {
         const qIdx = queue.indexOf(c);
-        c.targetX = REGISTER_QUEUE_START.x + qIdx * 1.15;
-        c.targetZ = REGISTER_QUEUE_START.z + (qIdx > 0 ? 0.55 : 0);
+        c.targetX = REGISTER_QUEUE_START.x + qIdx * 1.1;
+        c.targetZ = REGISTER_QUEUE_START.z + (qIdx > 0 ? 0.5 : 0);
       }
 
-      // Move toward target
       const dx = c.targetX - c.x;
       const dz = c.targetZ - c.z;
       const dist = Math.hypot(dx, dz);
-      let movedSpeed = 0;
 
       if (dist > 0.16) {
         const step = Math.min(dist, cfg.moveSpeed * dt);
         c.x += (dx / dist) * step;
         c.z += (dz / dist) * step;
-        movedSpeed = cfg.moveSpeed;
-        c.rig.root.rotation.y = Math.atan2(dx, dz);
+        if (Math.abs(dx) > 0.1) c.facingX = dx > 0 ? 1 : -1;
+        c.moving = true;
+        c.walkPhase += cfg.moveSpeed * dt * 3.0;
       } else {
-        // Arrived at destination
+        c.moving = false;
         if (c.state === 'shopping' && c.currentWant) {
-          c.rig.root.rotation.y = Math.PI; // face display
           if (titleAmbientOnly) {
-            // In title mode just wander happily
             c.state = 'leaving_happy';
             c.targetX = c.exitX;
-            c.targetZ = 7.4;
+            c.targetZ = 6.2;
           } else {
             const avail = this.save.displayStock[c.currentWant] || 0;
             if (avail > 0) {
               this.save.displayStock[c.currentWant] -= 1;
               c.bag.push(c.currentWant);
-              const mesh = createProduceMesh(c.currentWant, 0.78);
-              mesh.position.set((c.bag.length % 2 - 0.5) * 0.14, Math.floor(c.bag.length / 2) * 0.18, 0);
-              c.rig.carryAnchor.add(mesh);
-              this.syncProduceStacks();
               this.advanceCustomerWishlist(c);
             } else {
               c.state = 'waiting_stock';
               c.waitStockTimer = 5.5 * diff.patienceMultiplier;
-              this.setCustomerBubble(c, `¿${PRODUCE_MAP[c.currentWant].shortName}?`, '#fff0c2', 3.5);
+              c.bubble = { text: `¿${PRODUCE_MAP[c.currentWant].shortName}?`, bg: '#FFF0BF' };
+              c.bubbleTimer = 3.6;
             }
           }
         } else if (c.state === 'waiting_stock' && c.currentWant) {
-          const avail = this.save.displayStock[c.currentWant] || 0;
-          if (avail > 0) {
+          if ((this.save.displayStock[c.currentWant] || 0) > 0) {
             c.state = 'shopping';
           } else {
             c.waitStockTimer -= dt;
             c.patience -= dt * 1.45;
-            if (c.waitStockTimer <= 0) {
-              this.advanceCustomerWishlist(c);
-            }
+            if (c.waitStockTimer <= 0) this.advanceCustomerWishlist(c);
           }
-        } else if (c.state === 'queuing') {
-          c.rig.root.rotation.y = Math.PI; // face register
         } else if (c.state === 'leaving_happy' || c.state === 'leaving_angry') {
-          this.scene.remove(c.rig.root);
           this.customers.splice(i, 1);
           continue;
         }
       }
 
-      // Patience tick & visual bar during active play
       if (!titleAmbientOnly && (c.state === 'waiting_stock' || c.state === 'queuing')) {
         c.patience -= dt;
-        const ratio = THREE.MathUtils.clamp(c.patience / c.maxPatience, 0, 1);
-        if (c.rig.patienceBarGroup && c.rig.patienceBarFill) {
-          c.rig.patienceBarGroup.visible = true;
-          c.rig.patienceBarFill.scale.x = Math.max(0.01, ratio);
-          const barMat = c.rig.patienceBarFill.material as THREE.MeshBasicMaterial;
-          if (ratio > 0.5) barMat.color.setHex(0x45c257);
-          else if (ratio > 0.25) barMat.color.setHex(0xf2b529);
-          else barMat.color.setHex(0xe03b2a);
-        }
         if (c.patience <= 0) {
           this.handleCustomerAngryLeave(
             c,
@@ -1463,9 +1196,6 @@ export class FeriaGameEngine {
           );
         }
       }
-
-      c.rig.root.position.set(c.x, 0, c.z);
-      animateCharacterRig(c.rig, movedSpeed, dt, c.bag.length > 0, this.camera.quaternion);
     }
   }
 
@@ -1473,20 +1203,19 @@ export class FeriaGameEngine {
     if (c.wishlist.length > 0) {
       const next = c.wishlist.shift()!;
       c.currentWant = next;
-      const stand = this.world.displayStands.get(next)!;
+      const slot = PRODUCE_SLOTS[PRODUCE_MAP[next].slotIndex];
       c.state = 'shopping';
-      c.targetX = stand.x + (Math.random() - 0.5) * 0.4;
-      c.targetZ = stand.z + 1.25;
+      c.targetX = slot.displayX + (Math.random() - 0.5) * 0.4;
+      c.targetZ = slot.displayZ + 1.25;
     } else if (c.bag.length > 0) {
       c.currentWant = null;
       c.state = 'queuing';
     } else {
-      // Couldn't find any item in stock
       this.handleCustomerAngryLeave(c, '¡Vacío!');
     }
   }
 
-  // --- Worker AI (Reponedor, Cajero, Bodeguero) ---
+  // --- Worker AI ---
 
   private updateWorkers(dt: number) {
     for (const worker of this.workers.values()) {
@@ -1494,29 +1223,22 @@ export class FeriaGameEngine {
       const speed = 2.6 + level * 0.65;
 
       if (worker.type === 'cajero') {
-        // Stays behind cash register and automatically rings up the front customer
         worker.x = REGISTER_OPERATOR_POS.x;
         worker.z = REGISTER_OPERATOR_POS.z;
-        worker.rig.root.position.set(worker.x, 0, worker.z);
-        worker.rig.root.rotation.y = 0;
-
+        worker.moving = false;
         const front = this.getFrontQueueCustomer();
         if (front) {
           const duration = Math.max(0.55, (1.55 - level * 0.3) * (0.7 + front.bag.length * 0.14));
           front.checkoutProgress += dt / duration;
-          if (front.checkoutProgress >= 1) {
-            this.completeCustomerCheckout(front);
-          }
+          if (front.checkoutProgress >= 1) this.completeCustomerCheckout(front);
         }
-        animateCharacterRig(worker.rig, 0, dt, false);
         continue;
       }
 
       if (worker.type === 'bodeguero') {
-        // Patrols back aisle and automatically buys stock when storage crates drop low
         worker.actionTimer -= dt;
-        const minX = this.world.playBounds.minX + 1.4;
-        const maxX = this.world.playBounds.maxX - 1.4;
+        const minX = this.playBounds.minX + 1.4;
+        const maxX = this.playBounds.maxX - 1.4;
         worker.x += worker.patrolDir * (speed * 0.55) * dt;
         if (worker.x > maxX) {
           worker.x = maxX;
@@ -1526,8 +1248,9 @@ export class FeriaGameEngine {
           worker.patrolDir = 1;
         }
         worker.z = -3.15;
-        worker.rig.root.position.set(worker.x, 0, worker.z);
-        worker.rig.root.rotation.y = worker.patrolDir > 0 ? Math.PI / 2 : -Math.PI / 2;
+        worker.facingX = worker.patrolDir;
+        worker.moving = true;
+        worker.walkPhase += speed * 0.55 * dt * 3.0;
 
         if (worker.actionTimer <= 0) {
           const threshold = 4 + level * 2;
@@ -1540,20 +1263,17 @@ export class FeriaGameEngine {
             if (this.save.money >= cost) {
               this.save.money -= cost;
               this.save.storageStock[lowCrate] = (this.save.storageStock[lowCrate] || 0) + packQty;
-              const crate = this.world.storageCrates.get(lowCrate);
-              if (crate) this.spawnParticles(crate.x, 1.0, crate.z, 5, 'sparkle');
-              this.syncProduceStacks();
+              const slot = PRODUCE_SLOTS[PRODUCE_MAP[lowCrate].slotIndex];
+              this.spawnParticles(slot.crateX, slot.crateZ, 6, 'sparkle');
             }
           }
           worker.actionTimer = Math.max(1.8, 4.4 - level * 0.9);
         }
-        animateCharacterRig(worker.rig, speed * 0.55, dt, false);
         continue;
       }
 
       if (worker.type === 'reponedor') {
-        // Picks up produce from crates and restocks the lowest display stand
-        let moved = 0;
+        worker.moving = false;
         if (worker.state === 'idle') {
           const maxCap = getDisplayMaxCapacity(this.save.upgrades);
           let bestId: ProduceId | null = null;
@@ -1561,9 +1281,8 @@ export class FeriaGameEngine {
           for (const id of this.save.unlockedProduce) {
             const dStock = this.save.displayStock[id] || 0;
             const cStock = this.save.storageStock[id] || 0;
-            const ratio = dStock / maxCap;
-            if (cStock > 0 && ratio < lowestRatio) {
-              lowestRatio = ratio;
+            if (cStock > 0 && dStock / maxCap < lowestRatio) {
+              lowestRatio = dStock / maxCap;
               bestId = id;
             }
           }
@@ -1572,25 +1291,22 @@ export class FeriaGameEngine {
             worker.state = 'to_crate';
           }
         } else if (worker.state === 'to_crate' && worker.targetProduce) {
-          const crate = this.world.storageCrates.get(worker.targetProduce)!;
-          const tx = crate.x;
-          const tz = crate.z + 1.05;
-          const dx = tx - worker.x;
-          const dz = tz - worker.z;
+          const slot = PRODUCE_SLOTS[PRODUCE_MAP[worker.targetProduce].slotIndex];
+          const dx = slot.crateX - worker.x;
+          const dz = slot.crateZ + 1.05 - worker.z;
           const dist = Math.hypot(dx, dz);
           if (dist > 0.2) {
             const step = Math.min(dist, speed * dt);
             worker.x += (dx / dist) * step;
             worker.z += (dz / dist) * step;
-            worker.rig.root.rotation.y = Math.atan2(dx, dz);
-            moved = speed;
+            if (Math.abs(dx) > 0.1) worker.facingX = dx > 0 ? 1 : -1;
+            worker.moving = true;
+            worker.walkPhase += speed * dt * 3.0;
           } else {
             const take = Math.min(2 + level, this.save.storageStock[worker.targetProduce] || 0);
             if (take > 0) {
               this.save.storageStock[worker.targetProduce] -= take;
               for (let k = 0; k < take; k++) worker.carrying.push(worker.targetProduce);
-              this.syncWorkerCarryVisuals(worker);
-              this.syncProduceStacks();
               worker.state = 'to_display';
             } else {
               worker.state = 'idle';
@@ -1598,18 +1314,17 @@ export class FeriaGameEngine {
             }
           }
         } else if (worker.state === 'to_display' && worker.targetProduce) {
-          const stand = this.world.displayStands.get(worker.targetProduce)!;
-          const tx = stand.x;
-          const tz = stand.z - 1.05;
-          const dx = tx - worker.x;
-          const dz = tz - worker.z;
+          const slot = PRODUCE_SLOTS[PRODUCE_MAP[worker.targetProduce].slotIndex];
+          const dx = slot.displayX - worker.x;
+          const dz = slot.displayZ - 1.05 - worker.z;
           const dist = Math.hypot(dx, dz);
           if (dist > 0.2) {
             const step = Math.min(dist, speed * dt);
             worker.x += (dx / dist) * step;
             worker.z += (dz / dist) * step;
-            worker.rig.root.rotation.y = Math.atan2(dx, dz);
-            moved = speed;
+            if (Math.abs(dx) > 0.1) worker.facingX = dx > 0 ? 1 : -1;
+            worker.moving = true;
+            worker.walkPhase += speed * dt * 3.0;
           } else {
             const maxCap = getDisplayMaxCapacity(this.save.upgrades);
             while (worker.carrying.length > 0) {
@@ -1621,17 +1336,12 @@ export class FeriaGameEngine {
                 this.save.storageStock[id] = (this.save.storageStock[id] || 0) + 1;
               }
             }
-            this.syncWorkerCarryVisuals(worker);
-            this.syncProduceStacks();
-            this.spawnParticles(stand.x, 1.1, stand.z, 5, 'sparkle');
+            this.spawnParticles(slot.displayX, slot.displayZ, 5, 'sparkle');
             worker.state = 'idle';
             worker.targetProduce = null;
             this.checkMissionCompletion();
           }
         }
-
-        worker.rig.root.position.set(worker.x, 0, worker.z);
-        animateCharacterRig(worker.rig, moved, dt, worker.carrying.length > 0);
       }
     }
   }
@@ -1642,16 +1352,18 @@ export class FeriaGameEngine {
       p.life += dt;
       if (p.life >= p.maxLife) {
         p.active = false;
-        p.mesh.visible = false;
         continue;
       }
-      p.vy -= 9.2 * dt;
-      p.mesh.position.x += p.vx * dt;
-      p.mesh.position.y = Math.max(0.1, p.mesh.position.y + p.vy * dt);
-      p.mesh.position.z += p.vz * dt;
-      p.mesh.rotation.y += dt * 7;
-      const fade = 1 - p.life / p.maxLife;
-      p.mesh.scale.setScalar(Math.max(0.05, fade));
+      p.vy -= 260 * dt;
+      p.x += p.vx * dt;
+      p.z += p.vz * dt;
+      p.yOffset = Math.max(2, p.yOffset + p.vy * dt);
+    }
+    for (let i = this.popups.length - 1; i >= 0; i--) {
+      const pop = this.popups[i];
+      pop.life += dt;
+      pop.yOffset += 38 * dt;
+      if (pop.life >= pop.maxLife) this.popups.splice(i, 1);
     }
   }
 
@@ -1669,7 +1381,7 @@ export class FeriaGameEngine {
       this.save.xp = lv.xp;
       this.save.currentMissionIndex += 1;
       this.audio.playLevelUp();
-      this.spawnParticles(this.playerX, 1.8, this.playerZ, 18, 'coin');
+      this.spawnParticles(this.playerX, this.playerZ, 20, 'coin');
       this.showToast(
         `¡Misión completada: ${mission.title}! +${formatCLP(mission.rewardMoney)}`,
         'success',
@@ -1681,6 +1393,1058 @@ export class FeriaGameEngine {
   private showToast(text: string, tone: 'success' | 'warning' | 'info') {
     this.activeToast = { id: this.toastCounter++, text, tone };
     this.toastTimer = 3.2;
+  }
+
+  // =========================================================================
+  // MODERN 16-BIT SNES HD-2D RENDERER (VALPARAÍSO FERIA LIBRE)
+  // =========================================================================
+
+  private render2D() {
+    const ctx = this.ctx;
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+
+    ctx.imageSmoothingEnabled = false;
+
+    // 1. Stepped 16-bit SNES Valparaíso Coastal Sky with crisp pixel dithering bands
+    const bandH = Math.ceil(h * 0.14);
+    ctx.fillStyle = '#389AE6';
+    ctx.fillRect(0, 0, w, bandH);
+    drawPixelDitherBand(ctx, 0, bandH - 8, w, '#5BBDF7', 4, 2);
+    ctx.fillStyle = '#5BBDF7';
+    ctx.fillRect(0, bandH, w, bandH);
+    drawPixelDitherBand(ctx, 0, bandH * 2 - 8, w, '#8EE0FF', 4, 2);
+    ctx.fillStyle = '#8EE0FF';
+    ctx.fillRect(0, bandH * 2, w, h - bandH * 2);
+
+    ctx.save();
+    ctx.translate(Math.round(w / 2), Math.round(h * 0.56));
+    ctx.scale(this.camZoom, this.camZoom);
+    ctx.translate(Math.round(-this.camX * PX_PER_M), Math.round(-this.camZ * PX_PER_M));
+    ctx.imageSmoothingEnabled = false;
+
+    // 2 & 3. Pre-baked 16-bit Valparaíso Cerro Houses, Pacific Ocean, Hills & Cobblestones + Pixel Clouds
+    this.drawCloudsAndStaticBackdrop2D(ctx);
+
+    // 4. Neighboring 16-bit Feria Stalls (Left & Right)
+    this.drawNeighborStall2D(ctx, -15.4, -2.0, '#2B85D6', '#1C5B9E', '#FFF6DF');
+    this.drawNeighborStall2D(ctx, 15.4, -2.0, '#EB5A3C', '#B33520', '#FFF2D2');
+
+    // 5. Puesto LAS LILIS 16-bit Timber Deck Floor, Woven Rug & Scalloped Awning
+    this.drawStallFloorAndBackwall2D(ctx);
+
+    // 6. Depth-sorted 2.5D Render List (Storage Crates, Displays, Register, Player, Workers, Customers)
+    const drawList: Array<{ sortZ: number; draw: () => void }> = [];
+
+    const unlockedSet = new Set(this.save.unlockedProduce);
+    const tier = this.save.upgrades.stallTier;
+
+    for (const prod of PRODUCE_LIST) {
+      if (!unlockedSet.has(prod.id) || prod.requiredTier > tier) continue;
+      const slot = PRODUCE_SLOTS[prod.slotIndex];
+      const cStock = this.save.storageStock[prod.id] || 0;
+      const dStock = this.save.displayStock[prod.id] || 0;
+      const highlightCrate =
+        (this.proximity.type === 'pickup_crate' || this.proximity.type === 'buy_stock') &&
+        this.proximity.produceId === prod.id;
+      const highlightDisplay =
+        this.proximity.type === 'restock_display' && this.proximity.produceId === prod.id;
+
+      drawList.push({
+        sortZ: slot.crateZ,
+        draw: () => this.drawStorageCrate2D(ctx, prod.id, slot.crateX, slot.crateZ, cStock, highlightCrate),
+      });
+      drawList.push({
+        sortZ: slot.displayZ,
+        draw: () => this.drawDisplayStand2D(ctx, prod.id, slot.displayX, slot.displayZ, dStock, highlightDisplay),
+      });
+    }
+
+    // Cash Register Counter
+    drawList.push({
+      sortZ: REGISTER_POS.z,
+      draw: () => this.drawCashRegister2D(ctx),
+    });
+
+    // Entrance Chalkboards (Decor Level 2) & Flower Planters (Decor Level 3)
+    if (this.save.upgrades.decorLevel >= 2) {
+      drawList.push({
+        sortZ: 4.1,
+        draw: () => {
+          this.drawChalkboard2D(ctx, -6.5, 4.1, 'OFERTA', 'PALTAS');
+          this.drawChalkboard2D(ctx, 6.5, 4.1, 'LILIS', 'FRESCO');
+        },
+      });
+    }
+    if (this.save.upgrades.decorLevel >= 3) {
+      drawList.push({
+        sortZ: 3.9,
+        draw: () => {
+          this.drawFlowerPot2D(ctx, -7.5, 3.85);
+          this.drawFlowerPot2D(ctx, 7.5, 3.85);
+        },
+      });
+    }
+
+    // Player Character (Lili or Marcelo)
+    drawList.push({
+      sortZ: this.playerZ,
+      draw: () =>
+        drawPlayableCharacter2D(ctx, this.save.character, {
+          x: this.playerX * PX_PER_M,
+          y: this.playerZ * PX_PER_M,
+          scale: 1.24,
+          walkPhase: this.playerWalkPhase,
+          moving: this.playerMoving,
+          facingX: this.playerFacingX,
+          bounceScale: this.pickupBounce,
+          carrying: this.playerCarrying,
+        }),
+    });
+
+    // Workers
+    for (const wEnt of this.workers.values()) {
+      drawList.push({
+        sortZ: wEnt.z,
+        draw: () =>
+          drawWorker2D(ctx, wEnt.type, {
+            x: wEnt.x * PX_PER_M,
+            y: wEnt.z * PX_PER_M,
+            scale: 1.14,
+            walkPhase: wEnt.walkPhase,
+            moving: wEnt.moving,
+            facingX: wEnt.facingX,
+            carrying: wEnt.carrying,
+          }),
+      });
+    }
+
+    // Customers
+    for (const c of this.customers) {
+      const showPatience =
+        this.phase === 'playing' && (c.state === 'waiting_stock' || c.state === 'queuing');
+      drawList.push({
+        sortZ: c.z,
+        draw: () =>
+          drawCustomer2D(ctx, c.archetype, {
+            x: c.x * PX_PER_M,
+            y: c.z * PX_PER_M,
+            scale: 1.14,
+            walkPhase: c.walkPhase,
+            moving: c.moving,
+            facingX: c.facingX,
+            carrying: c.bag,
+            bubble: c.bubble,
+            patienceRatio: showPatience ? Math.max(0, Math.min(1, c.patience / c.maxPatience)) : undefined,
+          }),
+      });
+    }
+
+    drawList.sort((a, b) => a.sortZ - b.sortZ);
+    for (const item of drawList) item.draw();
+
+    // 7. Crisp 16-bit Coin & Sparkle Particles + Pixel Floating CLP Popups
+    this.drawParticlesAndPopups2D(ctx);
+
+    ctx.restore();
+
+    // 8. Modern HD-2D Atmospheric Polish: subtle warm sunlit golden bloom from upper-right Valparaíso sun
+    ctx.save();
+    const sunGlow = ctx.createRadialGradient(w * 0.88, 0, 20, w * 0.88, 0, Math.max(w, h) * 0.62);
+    sunGlow.addColorStop(0, 'rgba(255, 240, 175, 0.22)');
+    sunGlow.addColorStop(0.45, 'rgba(255, 224, 130, 0.06)');
+    sunGlow.addColorStop(1, 'rgba(255, 224, 130, 0)');
+    ctx.fillStyle = sunGlow;
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+  }
+
+  private buildStaticBackdropCanvas(): HTMLCanvasElement {
+    // Low-res crisp 16-bit pixel canvas (750x375 -> 4px logical pixels when drawn at 3000x1500!)
+    // Guarantees razor-sharp authentic SNES pixel art with blazing fast 1-call blit!
+    const off = document.createElement('canvas');
+    off.width = 750;
+    off.height = 375;
+    const ctx = off.getContext('2d')!;
+    ctx.imageSmoothingEnabled = false;
+    // Map world [-1500..1500, -760..740] by dividing by 4
+    ctx.translate(375, 190);
+
+    // 1. Sparkling Pacific Ocean Horizon Band (Valparaíso bay!)
+    ctx.fillStyle = '#2B7ECC';
+    ctx.fillRect(-375, -148, 750, 42);
+    ctx.fillStyle = '#47A4EB';
+    ctx.fillRect(-375, -148, 750, 10);
+    // Crisp pixel wave highlights
+    ctx.fillStyle = '#A8E2FF';
+    for (let wy = -144; wy <= -114; wy += 6) {
+      for (let wx = -360 + ((wy * 13) % 24); wx < 360; wx += 32) {
+        ctx.fillRect(wx, wy, 9, 1);
+        ctx.fillRect(wx + 14, wy + 2, 5, 1);
+      }
+    }
+
+    // 2. Stepped 16-bit Pixel Sun (upper right)
+    ctx.fillStyle = '#FFF09E';
+    ctx.fillRect(128, -172, 24, 24);
+    ctx.fillRect(124, -168, 32, 16);
+    ctx.fillRect(132, -176, 16, 32);
+    ctx.fillStyle = '#FFD038';
+    ctx.fillRect(131, -169, 18, 18);
+    ctx.fillRect(128, -166, 24, 12);
+
+    // 3. Layered 16-bit Valparaíso Green Hills (stepped pixel silhouette)
+    ctx.fillStyle = '#48994B';
+    for (let x = -375; x < 375; x += 2) {
+      const hillY =
+        -118 -
+        Math.round(Math.sin((x + 120) * 0.011) * 18 + Math.cos(x * 0.022) * 9);
+      ctx.fillRect(x, hillY, 2, -88 - hillY);
+    }
+    ctx.fillStyle = '#60B856';
+    for (let x = -375; x < 375; x += 2) {
+      const hillY =
+        -112 -
+        Math.round(Math.sin((x + 250) * 0.013) * 14 + Math.cos(x * 0.018) * 7);
+      ctx.fillRect(x, hillY, 2, -88 - hillY);
+    }
+
+    // 4. Colorful Stepped Valparaíso Cerro Houses in crisp 16-bit pixel art!
+    const houses = [
+      { x: -292, y: -130, w: 30, h: 30, col: '#F26449', shade: '#C4432E', roof: '#7D3B2B' },
+      { x: -256, y: -128, w: 30, h: 30, col: '#2E8CE6', shade: '#1D62AD', roof: '#A63A28' },
+      { x: -218, y: -138, w: 29, h: 38, col: '#FFCA3A', shade: '#D69918', roof: '#7A422B' },
+      { x: -182, y: -127, w: 32, h: 30, col: '#F25244', shade: '#B82E25', roof: '#5E3829' },
+      { x: -142, y: -140, w: 30, h: 40, col: '#2BC4B4', shade: '#1A8C82', roof: '#8E3E2F' },
+      { x: -104, y: -130, w: 32, h: 32, col: '#F25F8C', shade: '#BD3763', roof: '#693C2C' },
+      { x: -65, y: -142, w: 31, h: 40, col: '#4F7AE0', shade: '#3152A8', roof: '#9E4229' },
+      { x: -26, y: -131, w: 33, h: 33, col: '#FF8A33', shade: '#CC5C12', roof: '#6E3E2B' },
+      { x: 14, y: -140, w: 30, h: 38, col: '#3CC272', shade: '#248A4D', roof: '#8F3E2D' },
+      { x: 52, y: -129, w: 32, h: 32, col: '#FFD23F', shade: '#D19A15', roof: '#78412C' },
+      { x: 90, y: -141, w: 30, h: 39, col: '#E84848', shade: '#B02528', roof: '#5C3828' },
+      { x: 128, y: -130, w: 32, h: 32, col: '#2E95CC', shade: '#1B6694', roof: '#853D2A' },
+      { x: 168, y: -138, w: 30, h: 36, col: '#A464D9', shade: '#743CA3', roof: '#6E3D2D' },
+      { x: 205, y: -128, w: 31, h: 31, col: '#FF923B', shade: '#C96318', roof: '#783E2B' },
+      { x: 242, y: -137, w: 31, h: 36, col: '#2EB898', shade: '#1C806A', roof: '#8C3F2D' },
+    ];
+
+    for (const hObj of houses) {
+      // Dark pixel outline
+      ctx.fillStyle = INK;
+      ctx.fillRect(hObj.x - 1, hObj.y - 1, hObj.w + 2, hObj.h + 2);
+      // Main painted corrugated tin wall
+      ctx.fillStyle = hObj.col;
+      ctx.fillRect(hObj.x, hObj.y, hObj.w, hObj.h);
+      // Right shadow column + subtle horizontal tin siding ridges
+      ctx.fillStyle = hObj.shade;
+      ctx.fillRect(hObj.x + hObj.w - 4, hObj.y, 4, hObj.h);
+      for (let sy = hObj.y + 4; sy < hObj.y + hObj.h; sy += 4) {
+        ctx.fillRect(hObj.x, sy, hObj.w, 1);
+      }
+
+      // Stepped 16-bit pixel pitched roof with roof-tile ridges
+      const roofH = 10;
+      for (let ry = 0; ry < roofH; ry++) {
+        const inset = Math.floor(((roofH - 1 - ry) * (hObj.w / 2)) / roofH);
+        const rx = hObj.x - 2 + inset;
+        const rw = hObj.w + 4 - inset * 2;
+        ctx.fillStyle = INK;
+        ctx.fillRect(rx - 1, hObj.y - roofH + ry, rw + 2, 1);
+        ctx.fillStyle = ry % 2 === 0 ? hObj.roof : '#A8523A';
+        ctx.fillRect(rx, hObj.y - roofH + ry, rw, 1);
+      }
+      ctx.fillStyle = INK;
+      ctx.fillRect(hObj.x - 3, hObj.y, hObj.w + 6, 1);
+
+      // Warm lit SNES pixel windows with wooden sill & cross mullions
+      for (const wx of [hObj.x + 5, hObj.x + hObj.w - 12]) {
+        ctx.fillStyle = INK;
+        ctx.fillRect(wx - 1, hObj.y + 6, 8, 10);
+        ctx.fillStyle = '#FFF5CC';
+        ctx.fillRect(wx, hObj.y + 7, 6, 8);
+        ctx.fillStyle = '#FFE082';
+        ctx.fillRect(wx, hObj.y + 11, 6, 4);
+        ctx.fillStyle = '#7A4C2A';
+        ctx.fillRect(wx + 2, hObj.y + 7, 1, 8);
+        ctx.fillRect(wx, hObj.y + 10, 6, 1);
+        ctx.fillRect(wx - 1, hObj.y + 15, 8, 1);
+      }
+    }
+
+    // 5. Foreground 16-bit Pixel Foliage Ridge & Bush Clusters
+    ctx.fillStyle = '#388A3F';
+    ctx.fillRect(-375, -108, 750, 18);
+    for (let bx = -360; bx <= 360; bx += 22) {
+      const tall = (bx / 22) % 2 === 0;
+      ctx.fillStyle = INK;
+      ctx.fillRect(bx - 1, -114 - (tall ? 2 : 0), 18, 10);
+      ctx.fillStyle = tall ? '#45A848' : '#58C452';
+      ctx.fillRect(bx, -113 - (tall ? 2 : 0), 16, 9);
+      ctx.fillStyle = '#8AE874';
+      ctx.fillRect(bx + 2, -112 - (tall ? 2 : 0), 6, 2);
+    }
+
+    // 6. Upper Beveled Brick Sidewalk Curb
+    ctx.fillStyle = '#F2E2C2';
+    ctx.fillRect(-375, -93, 750, 12);
+    ctx.fillStyle = '#FFF5E0';
+    ctx.fillRect(-375, -93, 750, 2);
+    ctx.fillStyle = '#C9B38D';
+    ctx.fillRect(-375, -83, 750, 2);
+    for (let cx = -375; cx < 375; cx += 16) {
+      ctx.fillRect(cx, -93, 1, 12);
+    }
+    ctx.fillStyle = INK;
+    ctx.fillRect(-375, -81, 750, 1);
+
+    // 7. Authentic 16-bit SNES Beveled Cobblestone Street!
+    ctx.fillStyle = '#6E7A85'; // dark mortar base
+    ctx.fillRect(-375, -80, 750, 198);
+    for (let row = 0; row < 16; row++) {
+      const y = -78 + row * 12;
+      const offset = (row % 2) * 8;
+      for (let col = -24; col <= 24; col++) {
+        const x = col * 16 + offset;
+        const hash = Math.abs((row * 17 + col * 31) % 3);
+        const stoneCol = hash === 0 ? '#97A3AE' : hash === 1 ? '#8C98A3' : '#9FA9B3';
+        // Stone body (notched pixel corners)
+        ctx.fillStyle = stoneCol;
+        ctx.fillRect(x + 1, y, 12, 10);
+        ctx.fillRect(x, y + 1, 14, 8);
+        // Top-left sunlit pixel highlight
+        ctx.fillStyle = '#B8C4CE';
+        ctx.fillRect(x + 1, y + 1, 10, 1);
+        ctx.fillRect(x + 1, y + 1, 1, 6);
+        // Bottom-right shade edge
+        ctx.fillStyle = '#74808B';
+        ctx.fillRect(x + 2, y + 9, 11, 1);
+        ctx.fillRect(x + 13, y + 2, 1, 7);
+      }
+    }
+
+    // 8. Lower Sunny Sidewalk Promenade with Pixel Pavers
+    ctx.fillStyle = INK;
+    ctx.fillRect(-375, 117, 750, 1);
+    ctx.fillStyle = '#F5E6C8';
+    ctx.fillRect(-375, 118, 750, 68);
+    ctx.fillStyle = '#FFF6E3';
+    ctx.fillRect(-375, 118, 750, 2);
+    ctx.fillStyle = '#D4BE96';
+    for (let py = 132; py < 185; py += 16) {
+      ctx.fillRect(-375, py, 750, 1);
+    }
+    for (let px = -375; px < 375; px += 20) {
+      ctx.fillRect(px, 118, 1, 68);
+    }
+
+    return off;
+  }
+
+  private drawCloudsAndStaticBackdrop2D(ctx: CanvasRenderingContext2D) {
+    // 1. Blit pre-baked crisp 16-bit Valparaíso backdrop (pixel-sharp nearest-neighbor 4x!)
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(this.staticBgCanvas, -1500, -760, 3000, 1500);
+
+    // 2. Animated twinkling ocean glints (modern 16-bit living world detail)
+    ctx.fillStyle = '#FFFFFF';
+    const shimmerPhase = Math.floor(this.elapsed * 3);
+    for (let i = 0; i < 14; i++) {
+      const gx = -1280 + ((i * 207 + shimmerPhase * 28) % 2560);
+      const gy = -568 + (i % 4) * 28;
+      const w = (i + shimmerPhase) % 2 === 0 ? 16 : 8;
+      ctx.fillRect(gx, gy, w, 4);
+    }
+
+    // 3. Crisp 16-bit Puffy Pixel Clouds drifting gently across the sky
+    for (let i = 0; i < 5; i++) {
+      const cx = Math.round(-1100 + ((i * 520 + this.elapsed * 12) % 2400));
+      const cy = -712 + (i % 2) * 32;
+      // Soft cloud underside shadow
+      ctx.fillStyle = '#D6EEF9';
+      ctx.fillRect(cx - 24, cy + 12, 116, 12);
+      // Main bright cloud pixels
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(cx - 20, cy + 4, 108, 12);
+      ctx.fillRect(cx - 8, cy - 8, 84, 16);
+      ctx.fillRect(cx + 8, cy - 20, 48, 16);
+    }
+  }
+
+  private drawNeighborStall2D(
+    ctx: CanvasRenderingContext2D,
+    wx: number,
+    wz: number,
+    stripeA: string,
+    stripeAShade: string,
+    stripeB: string,
+  ) {
+    const x = Math.round(wx * PX_PER_M);
+    const y = Math.round(wz * PX_PER_M);
+    ctx.save();
+    ctx.translate(x, y);
+
+    // 16-bit wooden floor
+    drawSnesBox(ctx, -140, -140, 280, 320, {
+      fill: '#C99C66',
+      border: INK,
+      highlight: '#E3BA86',
+      shade: '#9C6D3D',
+      px: 4,
+    });
+
+    // 16-bit striped awning with pixel scalloped valence
+    const stripes = 7;
+    const sw = 280 / stripes;
+    for (let i = 0; i < stripes; i++) {
+      const sx = Math.round(-140 + i * sw);
+      const w = Math.ceil(sw);
+      ctx.fillStyle = i % 2 === 0 ? stripeA : stripeB;
+      ctx.fillRect(sx, -210, w, 82);
+      ctx.fillStyle = i % 2 === 0 ? stripeAShade : '#DFD2B8';
+      ctx.fillRect(sx, -128, w, 12);
+      ctx.fillRect(sx + 4, -116, w - 8, 6);
+    }
+    ctx.fillStyle = INK;
+    ctx.fillRect(-144, -214, 288, 4);
+    ctx.fillRect(-144, -214, 4, 100);
+    ctx.fillRect(140, -214, 4, 100);
+
+    // Neighbor pixel produce crates
+    const crateColors = ['#F2992E', '#4BB547', '#E64B3C'];
+    for (let i = 0; i < 3; i++) {
+      drawSnesBox(ctx, -115 + i * 82, 40, 68, 52, {
+        fill: '#A36835',
+        border: INK,
+        highlight: '#CC8D52',
+        shade: '#75461F',
+        px: 3,
+      });
+      drawSnesBox(ctx, -99 + i * 82, 52, 36, 26, {
+        fill: crateColors[i],
+        border: INK,
+        highlight: '#FFF6D8',
+        px: 3,
+      });
+    }
+    ctx.restore();
+  }
+
+  private drawStallFloorAndBackwall2D(ctx: CanvasRenderingContext2D) {
+    const tier = this.save.upgrades.stallTier;
+    const minX = Math.round((tier >= 2 ? -12.6 : -7.5) * PX_PER_M);
+    const maxX = Math.round((tier >= 3 ? 12.6 : 7.5) * PX_PER_M);
+    const floorW = maxX - minX;
+    const floorTop = Math.round(-5.5 * PX_PER_M);
+    const floorH = Math.round(9.9 * PX_PER_M);
+
+    ctx.save();
+
+    // Grounded 16-bit pixel drop shadow under timber deck
+    ctx.fillStyle = 'rgba(18, 34, 24, 0.28)';
+    ctx.fillRect(minX + 8, floorTop + 10, floorW, floorH);
+
+    // Warm 16-bit beveled golden wood plank deck
+    drawSnesBox(ctx, minX, floorTop, floorW, floorH, {
+      fill: '#E0B57E',
+      border: INK,
+      highlight: '#F5D5A6',
+      shade: '#B8874F',
+      px: 4,
+    });
+
+    // Crisp pixel wood plank seams, vertical board joints & tiny iron nails
+    for (let py = floorTop + 32; py < floorTop + floorH - 12; py += 32) {
+      ctx.fillStyle = '#BA8952';
+      ctx.fillRect(minX + 6, py, floorW - 12, 3);
+      ctx.fillStyle = '#F2CD9B';
+      ctx.fillRect(minX + 6, py + 3, floorW - 12, 2);
+
+      // Alternating plank joints + nail pixels
+      const rowIdx = Math.floor((py - floorTop) / 32);
+      const jointStart = minX + 68 + (rowIdx % 2) * 84;
+      for (let jx = jointStart; jx < maxX - 32; jx += 168) {
+        ctx.fillStyle = '#A87641';
+        ctx.fillRect(jx, py - 29, 3, 29);
+        ctx.fillStyle = '#6E4822';
+        ctx.fillRect(jx - 6, py - 22, 3, 3);
+        ctx.fillRect(jx + 6, py - 10, 3, 3);
+      }
+    }
+
+    // Soft shaded storage lane mat under top crates
+    ctx.fillStyle = 'rgba(156, 102, 46, 0.22)';
+    ctx.fillRect(minX + 24, floorTop + 18, floorW - 48, 96);
+
+    // Vibrant 16-bit Woven Chilean Feria Pixel Runner Rug across central aisle!
+    const rugX = -320;
+    const rugY = -168;
+    const rugW = 640;
+    const rugH = 44;
+    drawSnesBox(ctx, rugX, rugY, rugW, rugH, {
+      fill: '#FDF6E7',
+      border: '#3B2819',
+      highlight: '#FFFFFF',
+      shade: '#DFD2B8',
+      px: 3,
+    });
+    // Classic Chilean woven stripes + diamond pixel motif
+    ctx.fillStyle = '#2B8544';
+    ctx.fillRect(rugX + 12, rugY + 6, rugW - 24, 6);
+    ctx.fillStyle = '#E04432';
+    ctx.fillRect(rugX + 12, rugY + 16, rugW - 24, 12);
+    ctx.fillStyle = '#F5BE2E';
+    ctx.fillRect(rugX + 12, rugY + 32, rugW - 24, 6);
+    // Crisp white/gold pixel diamonds along center red stripe
+    for (let dx = rugX + 28; dx < rugX + rugW - 28; dx += 24) {
+      ctx.fillStyle = '#FFF5D6';
+      ctx.fillRect(dx, rugY + 18, 8, 8);
+      ctx.fillStyle = '#2B8544';
+      ctx.fillRect(dx + 2, rugY + 20, 4, 4);
+    }
+
+    // Crisp pixel floor zone stencil labels
+    ctx.fillStyle = 'rgba(84, 48, 18, 0.56)';
+    ctx.font = '700 12px "Silkscreen", "Plus Jakarta Sans", monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('BODEGA', minX + 32, floorTop + 130);
+    ctx.textAlign = 'right';
+    ctx.fillText('CAJA', maxX - 32, floorTop + 130);
+
+    // Awning cast shadow along top of timber deck
+    ctx.fillStyle = 'rgba(18, 36, 24, 0.16)';
+    ctx.fillRect(minX + 4, floorTop + 4, floorW - 8, 20);
+
+    // Back wooden wall panel with vertical timber slats
+    drawSnesBox(ctx, minX + 4, floorTop - 44, floorW - 8, 56, {
+      fill: '#9C6233',
+      border: INK,
+      highlight: '#BA7C46',
+      shade: '#6E401D',
+      px: 4,
+    });
+    ctx.fillStyle = '#754621';
+    for (let bx = minX + 36; bx < maxX - 24; bx += 36) {
+      ctx.fillRect(bx, floorTop - 40, 3, 48);
+    }
+
+    // Iconic Forest-Green & Warm-Cream Striped 16-bit Pixel Scalloped Feria Awning!
+    const awningY = floorTop - 132;
+    const awningH = 94;
+    const stripeCount = Math.max(12, Math.round(floorW / 44));
+    const sw = floorW / stripeCount;
+
+    // Outer pixel outline frame for awning roof
+    ctx.fillStyle = INK;
+    ctx.fillRect(minX - 4, awningY - 4, floorW + 8, awningH - 10);
+
+    for (let i = 0; i < stripeCount; i++) {
+      const sx = Math.round(minX + i * sw);
+      const w = Math.ceil(sw);
+      const isGreen = i % 2 === 0;
+      const topCol = isGreen ? '#298A4B' : '#FFFBF0';
+      const midCol = isGreen ? '#1D6B38' : '#F5EBD6';
+      const darkCol = isGreen ? '#144D28' : '#D9CCB0';
+
+      // Sunlit upper slope
+      ctx.fillStyle = topCol;
+      ctx.fillRect(sx, awningY, w, 24);
+      // Main awning body
+      ctx.fillStyle = midCol;
+      ctx.fillRect(sx, awningY + 24, w, awningH - 42);
+      // Stepped pixel scalloped bottom flap
+      ctx.fillStyle = INK;
+      ctx.fillRect(sx - 2, awningY + awningH - 18, w + 4, 14);
+      ctx.fillRect(sx + 4, awningY + awningH - 4, w - 8, 6);
+      ctx.fillStyle = darkCol;
+      ctx.fillRect(sx + 2, awningY + awningH - 18, w - 4, 10);
+      ctx.fillRect(sx + 6, awningY + awningH - 8, w - 12, 6);
+      // Crisp stripe divider line
+      ctx.fillStyle = INK;
+      ctx.fillRect(sx, awningY, 2, awningH - 18);
+    }
+
+    // Prominent 16-bit Pixel-Framed LAS LILIS Signboard + Real Uploaded Logo Medallion!
+    const signW = 432;
+    const signH = 94;
+    const signX = Math.round(-signW / 2 - 42);
+    const signY = awningY - 68;
+
+    // Signboard drop shadow
+    ctx.fillStyle = 'rgba(18, 36, 24, 0.34)';
+    ctx.fillRect(signX + 6, signY + 8, signW, signH);
+
+    // Emerald & gold SNES RPG nameplate frame
+    drawSnesBox(ctx, signX, signY, signW, signH, {
+      fill: '#1F5E34',
+      border: INK,
+      highlight: '#3EA35C',
+      shade: '#133D21',
+      px: 4,
+    });
+    drawSnesBox(ctx, signX + 8, signY + 8, signW - 16, signH - 16, {
+      fill: '#FDF6E7',
+      border: '#E59C24',
+      highlight: '#FFFFFF',
+      shade: '#E5D8BC',
+      px: 3,
+    });
+
+    // Crisp 16-bit tomato & carrot pixel icons flanking the title
+    drawProduce2D(ctx, 'tomate', signX + 46, signY + 47, 17);
+    drawProduce2D(ctx, 'zanahoria', signX + signW - 44, signY + 48, 17);
+
+    // Crisp SNES pixel display typography for LAS LILIS
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 36px "Silkscreen", "Fredoka", monospace';
+    ctx.fillStyle = '#D9CCB0';
+    ctx.fillText('LAS LILIS', signX + signW / 2 + 2, signY + 40);
+    ctx.fillStyle = '#19572E';
+    ctx.fillText('LAS LILIS', signX + signW / 2, signY + 38);
+
+    ctx.fillStyle = '#C9442A';
+    ctx.font = '700 11px "Silkscreen", "Plus Jakarta Sans", monospace';
+    ctx.fillText('PUESTO DE VERDURAS · VALPARAÍSO', signX + signW / 2, signY + 71);
+
+    // Pixel-Framed Medallion displaying the user's actual LAS LILIS logo!
+    const medX = signX + signW + 58;
+    const medY = signY + signH / 2;
+    const medR = 52;
+    drawSnesBox(ctx, medX - medR - 6, medY - medR - 6, (medR + 6) * 2, (medR + 6) * 2, {
+      fill: '#1F5E34',
+      border: INK,
+      highlight: '#E8B84B',
+      shade: '#123B20',
+      px: 4,
+    });
+    drawSnesBox(ctx, medX - medR, medY - medR, medR * 2, medR * 2, {
+      fill: '#FDF6E7',
+      border: '#E8B84B',
+      px: 3,
+    });
+
+    if (this.logoLoaded) {
+      ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.beginPath();
+      ctx.rect(medX - medR + 4, medY - medR + 4, (medR - 4) * 2, (medR - 4) * 2);
+      ctx.clip();
+      ctx.drawImage(this.logoImg, medX - medR + 4, medY - medR + 4, (medR - 4) * 2, (medR - 4) * 2);
+      ctx.restore();
+    }
+
+    // Decor Level 1: Colorful swaying 16-bit Valparaíso pixel bunting flags (Guirnaldas)
+    if (this.save.upgrades.decorLevel >= 1) {
+      const flagColors = ['#E84533', '#F7C931', '#2E8CE0', '#42B84E', '#F2852E'];
+      const flagCount = 16;
+      for (let i = 0; i < flagCount; i++) {
+        const t = i / (flagCount - 1);
+        const fx = Math.round(minX + 26 + t * (floorW - 52));
+        const fy = Math.round(awningY + awningH + 2 + Math.sin(t * Math.PI) * 18);
+        const sway = Math.round(Math.sin(this.elapsed * 3.2 + i * 0.6) * 3);
+        ctx.fillStyle = INK;
+        ctx.fillRect(fx - 12, fy - 2, 24, 10);
+        ctx.fillRect(fx - 8 + sway, fy + 8, 16, 8);
+        ctx.fillRect(fx - 4 + sway, fy + 16, 8, 6);
+        ctx.fillStyle = flagColors[i % flagColors.length];
+        ctx.fillRect(fx - 9, fy, 18, 8);
+        ctx.fillRect(fx - 5 + sway, fy + 8, 10, 6);
+        ctx.fillRect(fx - 2 + sway, fy + 14, 4, 4);
+      }
+    }
+
+    // Decor Level 3: Warm glowing modern-SNES feria lantern string
+    if (this.save.upgrades.decorLevel >= 3) {
+      const bulbs = 9;
+      for (let i = 0; i < bulbs; i++) {
+        const t = (i + 0.5) / bulbs;
+        const bx = Math.round(minX + 30 + t * (floorW - 60));
+        const by = awningY + awningH + 8;
+        ctx.fillStyle = 'rgba(255, 224, 112, 0.32)';
+        ctx.fillRect(bx - 12, by - 12, 24, 24);
+        drawSnesBox(ctx, bx - 7, by - 7, 14, 14, {
+          fill: '#FFE87A',
+          border: INK,
+          highlight: '#FFFFFF',
+          px: 2,
+        });
+      }
+    }
+
+    // Crisp 16-bit green operator zone frame behind Cash Register
+    const opX = Math.round(REGISTER_OPERATOR_POS.x * PX_PER_M);
+    const opY = Math.round(REGISTER_OPERATOR_POS.z * PX_PER_M);
+    const pulse = Math.round(Math.sin(this.elapsed * 4) * 3);
+    const zw = 64 + pulse * 2;
+    const zh = 36 + pulse;
+    ctx.fillStyle = 'rgba(56, 201, 88, 0.18)';
+    ctx.fillRect(opX - zw / 2, opY - zh / 2, zw, zh);
+    ctx.fillStyle = '#3BD65B';
+    ctx.fillRect(opX - zw / 2, opY - zh / 2, zw, 4);
+    ctx.fillRect(opX - zw / 2, opY + zh / 2 - 4, zw, 4);
+    ctx.fillRect(opX - zw / 2, opY - zh / 2, 4, zh);
+    ctx.fillRect(opX + zw / 2 - 4, opY - zh / 2, 4, zh);
+
+    ctx.restore();
+  }
+
+  private drawStorageCrate2D(
+    ctx: CanvasRenderingContext2D,
+    id: ProduceId,
+    wx: number,
+    wz: number,
+    stock: number,
+    highlight: boolean,
+  ) {
+    const prod = PRODUCE_MAP[id];
+    const x = Math.round(wx * PX_PER_M);
+    const y = Math.round(wz * PX_PER_M);
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    if (highlight) {
+      drawSnesBox(ctx, -40, -32, 80, 64, {
+        fill: 'rgba(66, 227, 107, 0.24)',
+        border: '#42E36B',
+        px: 3,
+      });
+    }
+
+    // Pixel shadow
+    ctx.fillStyle = 'rgba(18, 34, 24, 0.26)';
+    ctx.fillRect(-30, -16, 66, 48);
+
+    // 16-bit wooden crate body
+    drawSnesBox(ctx, -34, -24, 68, 50, {
+      fill: '#B87A40',
+      border: INK,
+      highlight: '#DEA364',
+      shade: '#825023',
+      px: 3,
+    });
+
+    // Colored top produce-ID trim
+    drawSnesBox(ctx, -31, -24, 62, 13, {
+      fill: prod.color,
+      border: INK,
+      highlight: 'rgba(255,255,255,0.35)',
+      px: 2,
+    });
+
+    // Dark recessed inner wooden crate hollow
+    ctx.fillStyle = '#6E411C';
+    ctx.fillRect(-27, -11, 54, 27);
+    ctx.fillStyle = '#573112';
+    ctx.fillRect(-27, -11, 54, 4);
+
+    // Stacked crisp 16-bit pixel vegetables inside crate
+    const shown = Math.min(stock, 6);
+    for (let i = 0; i < shown; i++) {
+      const col = i % 3;
+      const row = Math.floor(i / 3);
+      drawProduce2D(ctx, id, (col - 1) * 16, -2 + row * 11, 8.8);
+    }
+
+    // Pixel stock count tag at bottom-right corner
+    drawSnesBox(ctx, 10, 10, 28, 20, {
+      fill: stock === 0 ? '#D93B2B' : '#182E1E',
+      border: '#FDF6E7',
+      px: 2,
+    });
+    ctx.fillStyle = '#FDF6E7';
+    ctx.font = '700 10px "Silkscreen", "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(stock), 24, 20.5);
+
+    ctx.restore();
+  }
+
+  private drawDisplayStand2D(
+    ctx: CanvasRenderingContext2D,
+    id: ProduceId,
+    wx: number,
+    wz: number,
+    stock: number,
+    highlight: boolean,
+  ) {
+    const prod = PRODUCE_MAP[id];
+    const x = Math.round(wx * PX_PER_M);
+    const y = Math.round(wz * PX_PER_M);
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    if (highlight) {
+      drawSnesBox(ctx, -48, -38, 96, 76, {
+        fill: 'rgba(255, 210, 63, 0.28)',
+        border: '#FFD23F',
+        px: 3,
+      });
+    }
+
+    // Pixel shadow
+    ctx.fillStyle = 'rgba(18, 34, 24, 0.28)';
+    ctx.fillRect(-38, -14, 82, 54);
+
+    // Wooden stand base (front apron)
+    drawSnesBox(ctx, -42, -12, 84, 48, {
+      fill: '#8F5829',
+      border: INK,
+      highlight: '#B8783E',
+      shade: '#633A17',
+      px: 3,
+    });
+
+    // Slanted 16-bit wooden produce tray
+    drawSnesBox(ctx, -42, -32, 84, 44, {
+      fill: '#C98A4B',
+      border: INK,
+      highlight: '#EBBA7C',
+      shade: '#99622B',
+      px: 3,
+    });
+
+    // Recessed bed
+    ctx.fillStyle = '#9E652E';
+    ctx.fillRect(-35, -25, 70, 30);
+    ctx.fillStyle = '#7D4C1E';
+    ctx.fillRect(-35, -25, 70, 4);
+
+    // Stacked crisp 16-bit pixel vegetables!
+    const shown = Math.min(stock, 8);
+    for (let i = 0; i < shown; i++) {
+      const col = i % 4;
+      const row = Math.floor(i / 4);
+      drawProduce2D(ctx, id, -22 + col * 14.5, -14 + row * 12, 9.4);
+    }
+
+    // 16-bit dark chalkboard label strip on front of stand
+    drawSnesBox(ctx, -36, 12, 72, 19, {
+      fill: '#18241C',
+      border: prod.color,
+      px: 2,
+    });
+    ctx.fillStyle = '#FDF6E7';
+    ctx.font = '700 8px "Silkscreen", "Plus Jakarta Sans", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(prod.shortName.toUpperCase(), 0, 22);
+
+    // Bouncing 16-bit empty alert badge
+    if (stock === 0) {
+      const bob = Math.round(Math.sin(this.elapsed * 6) * 3);
+      drawSnesBox(ctx, 22, -38 + bob, 22, 22, {
+        fill: '#E03B2A',
+        border: '#FDF6E7',
+        highlight: '#FF8575',
+        px: 2,
+      });
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '700 13px "Silkscreen", monospace';
+      ctx.fillText('!', 33, -26 + bob);
+    }
+
+    ctx.restore();
+  }
+
+  private drawCashRegister2D(ctx: CanvasRenderingContext2D) {
+    const x = Math.round(REGISTER_POS.x * PX_PER_M);
+    const y = Math.round(REGISTER_POS.z * PX_PER_M);
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    // Pixel shadow
+    ctx.fillStyle = 'rgba(18, 34, 24, 0.28)';
+    ctx.fillRect(-50, -18, 108, 60);
+
+    // 16-bit wooden counter body
+    drawSnesBox(ctx, -54, -24, 108, 60, {
+      fill: '#9C6130',
+      border: INK,
+      highlight: '#C78548',
+      shade: '#6E401C',
+      px: 3,
+    });
+
+    // Counter tabletop
+    drawSnesBox(ctx, -56, -34, 112, 34, {
+      fill: '#D9A062',
+      border: INK,
+      highlight: '#F5C98E',
+      shade: '#A8733B',
+      px: 3,
+    });
+
+    // Pixel paper grocery bags on left
+    drawSnesBox(ctx, -46, -44, 26, 24, {
+      fill: '#DEB77E',
+      border: INK,
+      highlight: '#F5D9A8',
+      shade: '#B08750',
+      px: 2,
+    });
+
+    // Vintage 16-bit emerald cash register
+    drawSnesBox(ctx, -4, -54, 48, 38, {
+      fill: '#237A45',
+      border: INK,
+      highlight: '#4AB86D',
+      shade: '#144D2A',
+      px: 3,
+    });
+
+    // Glowing green LED pixel display
+    drawSnesBox(ctx, 4, -48, 32, 14, {
+      fill: '#6BFF8A',
+      border: '#123820',
+      highlight: '#C2FFD0',
+      px: 2,
+    });
+
+    // Crisp pixel keypad
+    ctx.fillStyle = '#FDF6E7';
+    for (let i = 0; i < 3; i++) {
+      ctx.fillRect(6 + i * 9, -28, 6, 5);
+    }
+
+    // Active checkout bouncing 16-bit pixel coin & progress bar when customer queues!
+    const front = this.getFrontQueueCustomer();
+    if (front && this.phase === 'playing') {
+      const bob = Math.round(Math.sin(this.elapsed * 6) * 5);
+      drawSnesBox(ctx, 5, -90 + bob, 28, 28, {
+        fill: '#FFD23F',
+        border: INK,
+        highlight: '#FFF6A8',
+        shade: '#CC8E12',
+        px: 3,
+      });
+      ctx.fillStyle = '#7A4704';
+      ctx.font = '700 15px "Silkscreen", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('$', 19, -75 + bob);
+
+      if (front.checkoutProgress > 0.02) {
+        drawSnesBox(ctx, -8, -104 + bob, 54, 10, {
+          fill: '#142419',
+          border: INK,
+          px: 2,
+        });
+        ctx.fillStyle = '#4FE062';
+        ctx.fillRect(-5, -101 + bob, Math.round(48 * Math.min(1, front.checkoutProgress)), 4);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  private drawChalkboard2D(ctx: CanvasRenderingContext2D, wx: number, wz: number, l1: string, l2: string) {
+    const x = Math.round(wx * PX_PER_M);
+    const y = Math.round(wz * PX_PER_M);
+    ctx.save();
+    ctx.translate(x, y);
+    drawSnesBox(ctx, -26, -48, 52, 54, {
+      fill: '#8A5628',
+      border: INK,
+      highlight: '#BA7E44',
+      shade: '#5E3715',
+      px: 3,
+    });
+    ctx.fillStyle = '#1E2E23';
+    ctx.fillRect(-20, -42, 40, 40);
+    ctx.fillStyle = '#FFD23F';
+    ctx.font = '700 8px "Silkscreen", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(l1, 0, -25);
+    ctx.fillStyle = '#FDF6E7';
+    ctx.fillText(l2, 0, -11);
+    ctx.restore();
+  }
+
+  private drawFlowerPot2D(ctx: CanvasRenderingContext2D, wx: number, wz: number) {
+    const x = Math.round(wx * PX_PER_M);
+    const y = Math.round(wz * PX_PER_M);
+    ctx.save();
+    ctx.translate(x, y);
+
+    // Pixel terracotta pot
+    drawSnesBox(ctx, -14, -18, 28, 22, {
+      fill: '#CF5D38',
+      border: INK,
+      highlight: '#F28B63',
+      shade: '#943B1F',
+      px: 3,
+    });
+    // Pixel leafy bush
+    drawSnesBox(ctx, -18, -42, 36, 26, {
+      fill: '#3BA644',
+      border: INK,
+      highlight: '#7EE06E',
+      shade: '#216B2A',
+      px: 3,
+    });
+    // Crisp pixel blossoms
+    for (const [fx, fy, fc] of [
+      [-10, -35, '#FFD23F'],
+      [4, -33, '#FF6B7B'],
+      [-2, -25, '#FFD23F'],
+    ] as const) {
+      ctx.fillStyle = INK;
+      ctx.fillRect(fx - 1, fy - 1, 8, 8);
+      ctx.fillStyle = fc;
+      ctx.fillRect(fx, fy, 6, 6);
+    }
+    ctx.restore();
+  }
+
+  private drawParticlesAndPopups2D(ctx: CanvasRenderingContext2D) {
+    for (const p of this.particles) {
+      if (!p.active) continue;
+      const sx = Math.round(p.x * PX_PER_M);
+      const sy = Math.round(p.z * PX_PER_M - p.yOffset);
+      const alpha = Math.max(0, 1 - p.life / p.maxLife);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      if (p.kind === 'coin') {
+        // Spinning 16-bit gold pixel coin
+        const spinW = Math.max(4, Math.round(Math.abs(Math.cos(p.life * 14)) * 12));
+        ctx.fillStyle = INK;
+        ctx.fillRect(sx - spinW / 2 - 2, sy - 8, spinW + 4, 16);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(sx - spinW / 2, sy - 6, spinW, 12);
+        ctx.fillStyle = '#FFF9C4';
+        ctx.fillRect(sx - spinW / 2, sy - 6, Math.max(2, spinW / 2), 4);
+      } else {
+        // Crisp 4-point 16-bit sparkle pixel cross
+        ctx.fillStyle = INK;
+        ctx.fillRect(sx - 5, sy - 2, 10, 4);
+        ctx.fillRect(sx - 2, sy - 5, 4, 10);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(sx - 4, sy - 1, 8, 2);
+        ctx.fillRect(sx - 1, sy - 4, 2, 8);
+      }
+      ctx.restore();
+    }
+
+    for (const pop of this.popups) {
+      const sx = Math.round(pop.x * PX_PER_M);
+      const sy = Math.round(pop.z * PX_PER_M - pop.yOffset);
+      const alpha = Math.max(0, 1 - pop.life / pop.maxLife);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.font = '700 15px "Silkscreen", "Fredoka", monospace';
+      ctx.textAlign = 'center';
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = '#18241C';
+      ctx.strokeText(pop.text, sx, sy);
+      ctx.fillStyle = '#FFF6C4';
+      ctx.fillText(pop.text, sx, sy);
+      ctx.restore();
+    }
   }
 
   private emitHud() {
@@ -1755,21 +2519,18 @@ export class FeriaGameEngine {
   public dispose() {
     this.disposed = true;
     window.cancelAnimationFrame(this.frameId);
-    window.clearTimeout(this.frameId);
+    window.clearTimeout(this.delayTimerId);
     window.removeEventListener('resize', this.handleResize);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleWindowBlur);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
-    const canvas = this.renderer.domElement;
-    canvas.removeEventListener('pointerdown', this.handleCanvasPointerDown);
+    this.canvas.removeEventListener('pointerdown', this.handleCanvasPointerDown);
     window.removeEventListener('pointermove', this.handleCanvasPointerMove);
     window.removeEventListener('pointerup', this.handleCanvasPointerUp);
-    canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     this.audio.dispose();
-    this.renderer.dispose();
-    if (canvas.parentElement === this.container) {
-      this.container.removeChild(canvas);
+    if (this.canvas.parentElement === this.container) {
+      this.container.removeChild(this.canvas);
     }
   }
 }

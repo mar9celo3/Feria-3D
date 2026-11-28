@@ -16,7 +16,7 @@ export const SETTINGS_STORAGE_KEY = 'las_lilis_mini_feria_settings_v1';
 
 export const ASSET_PATHS = {
   logo: '/assets/aistudio/file_000000009f34820ea51cc787c9cac760_6566f13c.png',
-  mateo: '/assets/aistudio/file_000000000a64820ea87f472168086029_3c729c1e.png',
+  marcelo: '/assets/aistudio/file_000000000a64820ea87f472168086029_3c729c1e.png',
   lili: '/assets/aistudio/file_000000002e38820e84ccadcb18ce8069_c2b1a63c.png',
 } as const;
 
